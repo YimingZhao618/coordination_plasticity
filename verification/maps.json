@@ -1,0 +1,56 @@
+{
+  "0_high": {
+    "layout": {
+      "level": "high",
+      "onion": 1,
+      "goal": 3,
+      "hatch": 2,
+      "pot": 1,
+      "plate": 0,
+      "flipped": 0,
+      "grid": [
+        "#####L#",
+        "O.#.P.#",
+        "#ATB#C#",
+        "#.#.#.G",
+        "#######"
+      ]
+    },
+    "orders": {
+      "all": 9,
+      "stop_A": 0,
+      "stop_B": 0,
+      "stop_C": 0
+    }
+  },
+  "0_low": {
+    "layout": {
+      "level": "low",
+      "onion": 1,
+      "goal": 3,
+      "hatch": 2,
+      "pot": 1,
+      "plate": 0,
+      "flipped": 0,
+      "grid": [
+        "#L#L#L#",
+        "O.O.O.#",
+        "#A#B#C#",
+        "#.G.G.G",
+        "#P#P#P#"
+      ]
+    },
+    "orders": {
+      "all": 21,
+      "stop_A": 14,
+      "only_A": 7,
+      "cap_A": 1,
+      "stop_B": 14,
+      "only_B": 7,
+      "cap_B": 1,
+      "stop_C": 14,
+      "only_C": 7,
+      "cap_C": 1
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "phase": "smoke",
+  "seeds": [
+    9001
+  ],
+  "histories": [
+    "S",
+    "L"
+  ],
+  "pairs": [
+    0
+  ],
+  "history_updates": 1,
+  "marks": [
+    0,
+    1,
+    2
+  ],
+  "envs": 2,
+  "rollout": 8,
+  "episodes": 2,
+  "horizon": 400,
+  "epochs": 1,
+  "minibatches": 2,
+  "hidden": 16,
+  "log_every": 1
+}

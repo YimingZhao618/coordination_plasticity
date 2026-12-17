@@ -1,0 +1,7 @@
+# CPU test versions. On the server, keep the existing GPU-enabled JAX in conda meal.
+jax==0.6.2
+flax==0.10.7
+optax==0.2.5
+chex==0.1.89
+numpy>=1.26,<2.3
+matplotlib>=3.8

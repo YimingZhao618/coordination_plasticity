@@ -1,0 +1,232 @@
+"""Independent PPO. The leading dimension indexes three distinct learners."""
+
+from typing import NamedTuple
+
+import jax
+import jax.numpy as j
+import optax
+
+from .kitchen import Kitchen, actions_for
+from .protocol import ROUTES
+
+
+class Learner(NamedTuple):
+    weights: dict
+    optim: tuple
+
+
+class Stream(NamedTuple):
+    key: j.ndarray
+    state: object
+    delivered: j.ndarray
+
+
+def init_mlp(key, d, h, n, out_scale):
+    def layer(k, m, r, gain):
+        return jax.nn.initializers.orthogonal(gain)(k, (m, r)), j.zeros(r)
+
+    keys = jax.random.split(key, 3)
+    return (
+        layer(keys[0], d, h, 1.414),
+        layer(keys[1], h, h, 1.414),
+        layer(keys[2], h, n, out_scale),
+    )
+
+
+def forward(net, x):
+    for w, b in net[:-1]:
+        x = jax.nn.relu(x @ w + b)
+    w, b = net[-1]
+    return x @ w + b, x
+
+
+def output(w, x):
+    logits, h = forward(w["actor"], x)
+    v, _ = forward(w["critic"], x)
+    return logits, v[..., 0], h
+
+
+actors = jax.vmap(output, in_axes=(0, 1), out_axes=1)
+
+
+def stats(logits, a):
+    lp = jax.nn.log_softmax(logits)
+    return j.take_along_axis(lp, a[..., None], -1)[..., 0], -(lp * j.exp(lp)).sum(-1)
+
+
+def mask_for(route):
+    return j.array(ROUTES[route], bool)
+
+
+def select_members(mask, new, old):
+    return jax.tree.map(
+        lambda n, o: j.where(mask.reshape((3,) + (1,) * (n.ndim - 1)), n, o), new, old
+    )
+
+
+def norm(w):
+    return j.sqrt(sum(j.sum(z * z) for z in jax.tree.leaves(w)))
+
+
+class Engine:
+    def __init__(self, c):
+        self.c = c
+        self.env = Kitchen(c.horizon)
+        self.tx = optax.chain(
+            optax.clip_by_global_norm(0.5), optax.adam(c.lr, eps=1e-5)
+        )
+        self.reset_batch = jax.vmap(self.env.reset, (None, 0))
+        self.view = jax.vmap(self.env.obs, (None, 0))
+        self.move = jax.vmap(self.env.step, (None, 0, 0))
+        self.control = jax.vmap(actions_for, (None, 0, 0, None, 0, None, None))
+        self.update = jax.jit(self._update)
+        self.evaluate = jax.jit(self._eval)
+        self.start = jax.jit(self._start)
+        self.initialize = jax.jit(self._initialize)
+
+    def _initialize(self, key):
+        def build(k):
+            a, v = jax.random.split(k)
+            d = 5 * 7 * 31
+            return {
+                "actor": init_mlp(a, d, self.c.hidden, 6, 0.01),
+                "critic": init_mlp(v, d, self.c.hidden, 1, 1.0),
+            }
+
+        w = jax.vmap(build)(jax.random.split(key, 3))
+        return Learner(w, jax.vmap(self.tx.init)(w))
+
+    def enter(self, learner):
+        if self.c.keep_optimizer:
+            return learner
+        return Learner(learner.weights, jax.vmap(self.tx.init)(learner.weights))
+
+    def _start(self, board, key):
+        key, sub = jax.random.split(key)
+        states = self.reset_batch(board, jax.random.split(sub, self.c.envs))
+        return Stream(key, states, j.zeros((self.c.envs, 3), j.int32))
+
+    def _act(self, w, board, s, counts, key, mask):
+        x = self.view(board, s)
+        logits, v, h = actors(w, x)
+        a = jax.random.categorical(key, logits)
+        a = self.control(
+            board, s, a, mask, counts, self.c.reference, self.c.low_ref_cap
+        )
+        lp, ent = stats(logits, a)
+        return x, a, lp, v, ent, h
+
+    def _eval(self, w, board, key, mask):
+        c = self.c
+        k1, k2 = jax.random.split(key)
+        s0 = self.reset_batch(board, jax.random.split(k1, c.episodes))
+
+        def tick(carry, k):
+            s, counts = carry
+            _, a, _, _, ent, h = self._act(w, board, s, counts, k, mask)
+            ns, ds, _, ev = self.move(board, s, a)
+            return (ns, counts + ds), (a, ds, ev, ent, h.sum(0))
+
+        init = (s0, j.zeros((c.episodes, 3), j.int32))
+        _, (a, ds, events, entropy, activation) = jax.lax.scan(
+            tick, init, jax.random.split(k2, c.horizon)
+        )
+        per_step = ds.sum(-1)
+        hit = j.cumsum(per_step, axis=0) >= c.orders
+        first = j.where(hit.any(0), j.argmax(hit, axis=0) + 1, -1)
+        return {
+            "actions": a.astype(j.int8),
+            "directions": s0.agent_dir_idx,
+            "delivered": ds.sum(0),
+            "events": events.sum(0),
+            "first": first,
+            "entropy": entropy.mean(0),
+            "inactive": (activation.sum(0) == 0).mean(-1),
+            "norm": jax.vmap(norm)(w),
+            "hits": hit[-1],
+        }
+
+    def _objective(self, w, x, a, old_lp, old_v, adv, ret):
+        logits, v, _ = output(w, x)
+        lp, entropy = stats(logits, a)
+        ratio = j.exp(lp - old_lp)
+        clip = self.c.clip
+        a_loss = -j.minimum(ratio * adv, j.clip(ratio, 1 - clip, 1 + clip) * adv).mean()
+        v_clip = old_v + j.clip(v - old_v, -clip, clip)
+        v_loss = 0.5 * j.maximum(j.square(v - ret), j.square(v_clip - ret)).mean()
+        return a_loss + 0.5 * v_loss - self.c.entropy * entropy.mean()
+
+    @staticmethod
+    def _reward(ds, bonus, previous, shaping):
+        return (ds.sum(-1) * 20.0 + shaping * bonus)[:, None]
+
+    def _update(self, learner, stream, board, mask, shaping):
+        c = self.c
+
+        def step(r, _):
+            nxt, action_key, reset_key = jax.random.split(r.key, 3)
+            x, a, lp, v, _, _ = self._act(
+                learner.weights, board, r.state, r.delivered, action_key, mask
+            )
+            ns, ds, bonus, _ = self.move(board, r.state, a)
+            done = ns.time >= c.horizon
+            reward = self._reward(ds, bonus, r.delivered, shaping)
+            # Every episode runs for exactly horizon ticks. Rollouts may straddle resets.
+            s = jax.lax.cond(
+                done[0],
+                lambda _: self.reset_batch(board, jax.random.split(reset_key, c.envs)),
+                lambda _: ns,
+                None,
+            )
+            counts = j.where(done[:, None], 0, r.delivered + ds)
+            return Stream(nxt, s, counts), (x, a, lp, v, reward, done, ds)
+
+        stream, (x, a, lp, v, rew, done, ds) = jax.lax.scan(
+            step, stream, None, length=c.rollout
+        )
+        _, last_v, _ = actors(learner.weights, self.view(board, stream.state))
+
+        def backward(carry, sample):
+            gae, next_v = carry
+            r, d, values = sample
+            discount = c.gamma * (~d[:, None])
+            delta = r + discount * next_v - values
+            gae = delta + discount * c.gae * gae
+            return (gae, values), gae
+
+        _, adv = jax.lax.scan(
+            backward, (j.zeros_like(last_v), last_v), (rew, done, v), reverse=True
+        )
+        ret = adv + v
+        adv = (adv - adv.mean((0, 1), keepdims=True)) / (
+            adv.std((0, 1), keepdims=True) + 1e-8
+        )
+        size = c.rollout * c.envs
+        data = [t.reshape((size,) + t.shape[2:]) for t in (x, a, lp, v, adv, ret)]
+
+        def optimize(ls, idx):
+            batch = [j.swapaxes(t[idx], 0, 1) for t in data]
+            # No reduction across members in gradients, clipping, Adam or normalization.
+            losses, g = jax.vmap(jax.value_and_grad(self._objective))(
+                ls.weights, *batch
+            )
+            changes, opt = jax.vmap(self.tx.update)(g, ls.optim, ls.weights)
+            proposal = Learner(optax.apply_updates(ls.weights, changes), opt)
+            return select_members(mask, proposal, ls), (losses, jax.vmap(norm)(g))
+
+        key, perm = jax.random.split(stream.key)
+        indices = jax.vmap(lambda k: jax.random.permutation(k, size))(
+            jax.random.split(perm, c.epochs)
+        )
+        model, (loss, grad) = jax.lax.scan(
+            optimize, learner, indices.reshape((c.epochs * c.minibatches, -1))
+        )
+        metrics = {
+            "loss": loss.mean(0),
+            "grad": grad.mean(0) * mask,
+            "orders": ds.sum(),
+            "reward": rew.mean(),
+        }
+        if c.phase == "smoke":
+            metrics["trace"] = a
+        return model, stream._replace(key=key), metrics

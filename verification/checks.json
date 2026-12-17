@@ -1,0 +1,61 @@
+{
+  "start": [
+    "85780d2d3334d34c0224bdadfab48ce3e3071746361dba47dc7f276423c1cd24",
+    "51b012468f979762ed75690bcf94263849a454fb5e59e64377f9967e2aa59659",
+    "b43f799d932e00897ed92600a80d13f703e6e24b1e1e389b23c69afdd2af630c"
+  ],
+  "updates": {
+    "J": {
+      "changed": [
+        true,
+        true,
+        true
+      ],
+      "hashes": [
+        "4781051b31b63695d0cfa04ea42533ea3cec5ce016382c44e69fedac7d5be31c",
+        "19b14bbd56caff366688d322c876a8579aa50522c783fdf0f817a78e0f421890",
+        "c87c5813519a2c1832b74c9337c503f5c32aa4ea42840eba9f908a22cf436b3a"
+      ]
+    },
+    "A": {
+      "changed": [
+        true,
+        false,
+        false
+      ],
+      "hashes": [
+        "408dac1ffd3794e7b8b71463337d3c95fd2df6845604ff234a9c5eaa11dc6606",
+        "51b012468f979762ed75690bcf94263849a454fb5e59e64377f9967e2aa59659",
+        "b43f799d932e00897ed92600a80d13f703e6e24b1e1e389b23c69afdd2af630c"
+      ]
+    },
+    "B": {
+      "changed": [
+        false,
+        true,
+        false
+      ],
+      "hashes": [
+        "85780d2d3334d34c0224bdadfab48ce3e3071746361dba47dc7f276423c1cd24",
+        "98b115e621cb016989dee9076008ffd64b739cc0b9286e19e414efb28ae5a644",
+        "b43f799d932e00897ed92600a80d13f703e6e24b1e1e389b23c69afdd2af630c"
+      ]
+    },
+    "C": {
+      "changed": [
+        false,
+        false,
+        true
+      ],
+      "hashes": [
+        "85780d2d3334d34c0224bdadfab48ce3e3071746361dba47dc7f276423c1cd24",
+        "51b012468f979762ed75690bcf94263849a454fb5e59e64377f9967e2aa59659",
+        "e7cc0e5a2d5f71320b6ef3d8fe379445790c76f6bffc29e2bc4ba5c3de8101a9"
+      ]
+    }
+  },
+  "restore_same_trace": true,
+  "reset_at_horizon": true,
+  "script_replay": true,
+  "device": "TFRT_CPU_0"
+}
