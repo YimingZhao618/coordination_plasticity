@@ -1,0 +1,16 @@
+{
+  "phase": "v2_full_smoke",
+  "seeds": [9001],
+  "history_updates": 1,
+  "marks": [0, 1, 2],
+  "skill_marks": [0, 1, 2],
+  "skill_episodes": 4,
+  "sr_window": 1,
+  "envs": 2,
+  "rollout": 16,
+  "episodes": 2,
+  "epochs": 1,
+  "minibatches": 2,
+  "hidden": 16,
+  "log_every": 1
+}

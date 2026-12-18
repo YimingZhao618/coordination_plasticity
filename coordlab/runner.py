@@ -91,13 +91,16 @@ def measure(e, model, board, rng, route, path):
     return summary
 
 
-def advance(e, board, model, stream, start, stop, end, route, progress, label, log):
+def advance(e, board, model, stream, start, stop, end, route, progress, label, log,
+            *, update_mask=None, script_mode=None, donor=None, activity_window=None):
     c = e.c
-    mask = mask_for(route)
+    mask = mask_for(route) if update_mask is None else update_mask
     for n in range(start + 1, stop + 1):
         scale = np.float32(c.shaping * (1 - (n - 1) / max(1, end - 1)))
-        model, stream, metrics = e.update(model, stream, board, mask, scale)
+        model, stream, metrics = e.update(model, stream, board, mask, scale, script_mode, donor)
         progress.done += 1
+        if activity_window is not None:
+            activity_window.append(np.asarray(metrics['unit_activity']))
         if n == 1 or n % c.log_every == 0 or n == stop:
             m = jax.device_get(metrics)
             if not all(np.isfinite(x).all() for x in m.values()):
@@ -107,7 +110,7 @@ def advance(e, board, model, stream, start, stop, end, route, progress, label, l
                 dict(
                     update=n,
                     shaping=float(scale),
-                    **{a: x.tolist() for a, x in m.items()},
+                    **{a: x.tolist() for a, x in m.items() if a != 'unit_activity'},
                 ),
             )
             progress.print(f"{label} {n}/{end}")

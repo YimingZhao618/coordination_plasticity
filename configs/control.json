@@ -32,5 +32,11 @@
   "orders": 2,
   "low_ref_cap": 1,
   "reference": 1,
+  "target_rate": 0.5,
+  "sr_window": 16,
+  "rua_threshold": 0.25,
+  "pass_steps": 24,
+  "load_steps": 12,
+  "scoop_steps": 12,
   "log_every": 16
 }

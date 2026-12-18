@@ -49,7 +49,11 @@ def fingerprint(c):
     root = Path(__file__).parent
     src = [
         root / k
-        for k in ("ippo.py", "kitchen.py", "protocol.py", "runner.py", "storage.py")
+        for k in ("ippo.py", "kitchen.py", "protocol.py", "runner.py", "storage.py",
+                  "metrics.py", "handoffs.py", "diagnostics.py", "v2_cli.py",
+                  "v2_protocol.py", "v2_kitchen.py", "v2_runner.py", "observations.py",
+                  "history_layouts.py", "history_kitchen.py", "personal_kitchen.py",
+                  "full_runner.py", "full_report.py")
     ]
     for f in [*src, *sorted((root / "_meal").rglob("*.py"))]:
         h.update(f.read_bytes().replace(b"\r\n", b"\n"))

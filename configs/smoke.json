@@ -23,5 +23,6 @@
   "epochs": 1,
   "minibatches": 2,
   "hidden": 16,
+  "sr_window": 1,
   "log_every": 1
 }

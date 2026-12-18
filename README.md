@@ -1,91 +1,60 @@
-# 三人协作可塑性验证
 
-**反复换任务后，同一队伍的三名成员各自还能学好新职责，三个人一起学却变慢了吗？** 本项目按老师方案第 4–8 页实现首轮筛查。成员身份一直固定，改变的是任务布局与训练经历。项目自带 MEAL 的必要环境源码，使用三套独立 IPPO 网络，无需旧队友权重。
+# 协作可塑性实验
 
-[先读实验设计](实验设计.md) · [代码来源](NOTICE.md)
+**多场景长序列使用前 19 张历史厨房与第 20 张 V2 共同考场。** 历史图包含独立灶台、共享厨房、单台传料和两段接力四类。三套独立 PPO 网络与各自的优化器一路延续。H20 先练甲，随后在相同厨房切乙。V2 中 A、B 同时出发，各自只能看到自己的托盘状态。甲、乙的清洗时长分别为 8、2 与 2、8 步。
 
-## 在服务器上先做工程检查
+## 七项实验
 
-把桌面上的压缩包上传到服务器的主目录。以下命令在 Linux 终端执行。若已上传完整文件夹，跳过解压。
-
-```bash
-cd ~
-unzip -n coordination_plasticity.zip
-cd ~/coordination_plasticity
-conda activate meal
-python -c "import jax, flax, optax, chex, numpy, matplotlib; print('JAX', jax.__version__)"
-GPU=2 bash scripts/server.sh check
-```
-
-建议沿用之前能运行 MEAL 的 meal 环境。若只有绘图依赖缺失，在该环境执行 `python -m pip install matplotlib`。requirements.txt 记录本地 CPU 检查的依赖范围。已有 GPU 版 JAX 时保留原环境。脚本只对本次进程取消 LD_LIBRARY_PATH、关闭显存预分配，并要求 JAX 能使用 GPU。只开放物理卡 2 时，JAX 可能显示设备 0。
-
-**先看检查结果。** 终端最后应显示 PASS。检查包含脚本全员完成、逐人停下、弱依赖独立完成、参考队友送汤上限、历史地图脚本可达、四条路线更新权限、400 步重置、动作回放、恢复后首批轨迹与更新一致。仅做微型更新测试。遇到报错先保留 logs 下的日志。
-
-## 分阶段运行
-
-每行是独立命令。先检查和短测，确认任务可学后再跑筛查。
-
-| 目的 | 命令 | 应当查看什么 |
-|---|---|---|
-| 只列预算和地图 | `bash scripts/server.sh plan` | 48 条目标路线与 83,361,792 个联合训练步 |
-| 工程短测 | `GPU=2 bash scripts/server.sh smoke` | 1 个工程种子、53 次极小更新、报告和检查点。得分不能用于答辩 |
-| 从零校准 | `GPU=2 bash scripts/server.sh calibrate --seeds 0` | 实际使用独立种子 170000。两张目标图分别从随机网络开始，检查是否全程零分或很快满分 |
-| 先跑一个筛查种子 | `GPU=2 bash scripts/server.sh run --seeds 0` | 21 段历史，16 条目标路线 |
-| 看第一个种子 | `bash scripts/server.sh report --seeds 0` | partial_0 中的 summary.md、history.csv、curves.csv |
-| 补其余种子 | `GPU=2 bash scripts/server.sh run --seeds 1 2` | 与第一个种子同配置，输出自动合并到同一项目目录 |
-| 全部汇总 | `bash scripts/server.sh report` | report/summary.md 及同目录 CSV 和两张图 |
-
-若第一轮发现历史没学会，或两类目标布局一边全零、一边直接满分，先用调试种子统一调整预算、地图或达标线，锁定配置后重跑。不要把这种结果解读成协作能力差距。需要用第二块空闲 GPU 时，两个终端分别传不同 GPU 和不同的 --seeds，避免重复运行同一个种子。
-
-## 进度、保存和恢复
-
-- 默认第 1 次、每 16 次更新及每个测量点打印进度。显示本路线进度、本次命令累计联合步数、已用与剩余小时数、整张卡利用率及已用显存。首次编译和额外评测都会影响 ETA。只传一个种子时，剩余时间只覆盖该种子。
-- 每段历史结束保存一次。目标路线在 0、16、32、64、128、256、384、512 保存模型、Adam 状态、环境状态和随机数。所有评测另存未塑形数据和动作。首轮预留数 GB 磁盘空间。
-- 运行中断时原命令重跑，恢复最近完成的保存点。被强制杀进程后若残留 .running，先查看其中的主机名和 PID，确认该进程已退出后再移除相应锁文件。普通退出自动清锁。
-- 配置和训练源码共同决定目录名称。改阈值或预算会生成新目录。跨 GPU、不同 JAX 版本不保证逐位相同。不要在同一批结果中途替换训练源码。
-- 服务器解压时如果旧工程同名，先选择一个新的空目录解压，避免 `unzip -n` 跳过旧文件。
-
-## 看结果
-
-每次命令起始行都会给出实际输出目录。以下路径相对于该目录。
-
-| 文件 | 用途 |
+| 实验 | 实现 |
 |---|---|
-| checks/maps.json、checks/scripted_history.csv | 每张图脚本能否完成任务，停掉谁会失败 |
-| checks/checks.json | 初始状态、四条路线的更新哈希及恢复检查 |
-| calibration/seed170000/high 或 low | 从零训练各测量点的 eval.json 与原始评测 |
-| seed0/manifest.json | 布局、历史顺序、超参数、设备、本方初始哈希 |
-| seed0/S/D0/high/A/u00016 | 短历史强依赖 A 单练，第 16 次更新的评测、状态、三人哈希 |
-| report/history.csv | 每段历史任务起点与终点，先确认获得了有效训练经历 |
-| report/checkpoints.csv、episodes.csv | 分阶段、逐局数据。A、B、C 列对应成员，各成员行为列是每局平均次数 |
-| report/curves.csv | 每条曲线起点、终点、归一化面积、首次观察到达标的更新点、是否从未达标 |
-| report/paired.csv、per_seed.csv、intervals.csv | 每对布局、逐种子以及整块重采样统计，分别列原始面积、减起点面积、起点、终点与汤数面积 |
-| report/retention.csv | 新任务训练前后重测 H20 和独立参照图。delta 为后减前，负数表示下降 |
+| 一 · 新规则适应 | S/M/L/R 和历史分块复核，从逐阶段存档进入 H20。比较进入乙共同学习、留在甲继续训练和从头学乙。保存进入 H20 前后表现、学习曲线、达标时间及旧图回访 |
+| 二 · 个人技能 | A 放到远台或近台，B 从远台或近台取料下锅，C 按熟前或熟后要求拿盘送餐。所有测验从 H20 存档另起，环境对成功只给 1 分。输出基本操作、个体曲线、错选与成功耗时 |
+| 三 · 单练与合练 | 训练 I-A、I-B、I-C 和原队合练，计算 D。保留原队冻结五分支与只让脚本负责送餐的 AB 分支。可选用独立校准的冻结学习策略替换脚本搭档 |
+| 四 · 单练后重组 | 每个检查点从 I-A/I-B/I-C 各取实际学过的成员，同一批开局冻结评测 F。检查第 0 次重组与共同学习起点一致 |
+| 五 · 强弱依赖 | 在 H20 前从同一学习器分支，比较独立双台和互通柜。在互通柜中分别结算实际放料侧与取料侧的托盘时长，输出 K |
+| 六 · 交接过程 | 保存首次移动、首次到台、最终取料、冲突快台、改道、补救、时间窗口、汤熟到装汤以及初始方向干预结果。CPL 按 V2 方案暂停 |
+| 七 · 单图历史 | 同一张 V2 上比较甲 1 段与甲 20 段后的首次迁移，以及集中和交替后重学乙。每条历史均跑原队冻结五分支。用 100 次同条件重复确定旧选台偏好，支持甲乙对调 |
 
-例如要逐步看第一个种子的强依赖合练路线，在第 128 次更新的第 1 局做了什么，运行
+报表还记录参数与优化器校验值、FAU、基于近 16 次更新的梯度活动、旧能力下降和八种新旧网络组合。D、K 分别保留达标率 AUC 与平均送汤 AUC。弱依赖组若本身没有适应空间，K 需要结合曲线解释。
 
-```bash
-GPU=2 bash scripts/server.sh replay --seeds 0 --history L --pair 0 --level high --route J --mark 128 --episode 0
-```
+## 环境和验收
 
-回放会核验全部事件和送汤数，随后输出 replay_0.csv。每行给出本步动作、移动后的坐标、手持物、锅状态和累计交付量。
+服务器可沿用支持 GPU 的 conda `meal` 环境。本地验证使用 Python 3.12、JAX 0.6.2、Flax 与 Optax，版本见 `requirements.txt`。
 
-## 按需要追加，默认不执行
+~~~bash
+conda activate meal
 
-```bash
-GPU=2 bash scripts/server.sh skills --seeds 0
-GPU=2 bash scripts/server.sh mix --seeds 0
-GPU=2 bash scripts/server.sh run --config configs/control.json --seeds 0
-bash scripts/server.sh report --config configs/control.json --seeds 0
-```
+# 规则脚本验收 19 张历史图和 V2
+GPU=2 bash scripts/server.sh check --suite --config configs/full_smoke.json
 
-skills 从各历史的目标任务起点副本开始，另测局部动作学习，输出 seed0/skills.csv 与 skill_auc.csv。mix 只读取 J 路线的检查点，每段做 8 次组合评测，输出 seed0/mix.csv。control 使用完整四组历史，建立独立结果目录，会重跑 S、L。先判断筛查是否值得追加，再启动这批计算。复验可在新配置内设置 reference 为 2，或单独把 keep_optimizer、shuffle_early 改为 true，每次只变一个条件。
+# 小预算验证长序列、六项对照和单图实验七
+GPU=2 bash scripts/server.sh run --suite --experiment-seven --config configs/full_smoke.json
+bash scripts/server.sh report --suite --experiment-seven --config configs/full_smoke.json
+~~~
 
-## 代码导航
+`full_smoke.json` 每张历史图只更新一次。训练分数仅用于检查数据流、存档和统计。规则脚本能送出汤，仍需正式数据判断 IPPO 能否在计划预算内学好。
 
-- coordlab/protocol.py 定义预算、历史、留出任务与镜像排除。
-- coordlab/kitchen.py 定义工作站、物品交接、参考策略和脚本检查。底层 MEAL 代码在 coordlab/_meal。
-- coordlab/ippo.py 实现三组策略与价值网络、独立 Adam、PPO 更新、评测。
-- coordlab/runner.py 管理分支、进度、回测与续跑。storage.py 负责写入、哈希和配置隔离。
-- coordlab/checks.py、skills.py、diagnostics.py 管理工程核验、独立动作测验、从零校准和策略组合。
-- coordlab/report.py 输出统计、图表与首轮解读。tests 提供协议和统计单元测试。
+## 查看预算和启动选项
+
+以下为正式配置示例。运行前可用同样参数执行 `plan`。
+
+~~~bash
+bash scripts/server.sh plan --suite --experiment-seven --config configs/v2_formal.json --seeds 100
+
+GPU=2 bash scripts/server.sh run --suite --experiment-seven --config configs/v2_formal.json --seeds 100
+bash scripts/server.sh report --suite --experiment-seven --config configs/v2_formal.json --seeds 100
+~~~
+
+- `--suite` 开启多场景实验一至六，默认组别是 `S M L R L_blocked`。用 `--groups S L` 可缩小运行范围。
+- `--experiment-seven` 跑同一张 V2 上的四种历史。它可以独立执行，也可以与 `--suite` 同时执行。只跑一个历史用 `--history short` 等选项。用 `--swap-roles --experiment-seven` 单独运行甲乙对调的复核。
+- `--suite --setups main pot_up pot_down_swap reverse` 增加两张复核厨房和反向切换。每套考场都从同一前序存档进入，也有对应的互通柜对照。
+- `calibrate --suite` 用配置里的独立种子训练能完成目标任务的队伍。通过达标率检查后，`run --suite --real-helpers` 加入两套已冻结的学习搭档。脚本与真策略对照分别输出。
+- 将配置中 `shaping` 设为 0 可复核去掉辅助奖励的版本。每段训练步数、评测点和正式种子可以在 JSON 中覆盖。
+
+## 检查点和输出
+
+相同配置、代码与输出路径支持从检查点续跑。每个种子独立加锁。历史目录中的 `boundary.json` 保存每段进入和结束时三名成员的参数与优化器校验值，H20 的进入值会与 H19 结束值核对。每个学习分支的 `hashes.json` 检查冻结成员。
+
+多场景报告位于 `results/v2_<指纹>/multi/`，包括 `curves.csv`、`scores.csv`、`personal_scores.csv`、`entry_and_forgetting.csv`、`paired_D_K.csv` 和配对区间表。旧图逐张回访、交接、方向干预、FAU 和梯度活动文件保存在对应组与检查点下。单图实验七在同一结果根目录下独立存放，汇总为 `within_history.csv`、`history_contrasts.csv`、区间表和逐组 `habit.csv`。
+
+本版用统一的 7×9 空间观察，旧先行版与早期 V2 向量观察的存档形状不同。当前结果目录按代码与配置指纹区分。旧项目入口仍可通过 `python -m coordlab legacy plan --config configs/pilot.json` 查看。

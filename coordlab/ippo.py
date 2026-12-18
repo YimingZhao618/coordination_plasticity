@@ -69,9 +69,12 @@ def norm(w):
 
 
 class Engine:
-    def __init__(self, c):
+    def __init__(self, c, environment=None):
         self.c = c
-        self.env = Kitchen(c.horizon)
+        self.env = Kitchen(c.horizon) if environment is None else environment
+        self.use_original_policies = environment is not None
+        self.delivery_reward = getattr(self.env, 'delivery_reward', 20.0)
+        self.obs_size = getattr(self.env, "obs_size", 5 * 7 * 31)
         self.tx = optax.chain(
             optax.clip_by_global_norm(0.5), optax.adam(c.lr, eps=1e-5)
         )
@@ -87,7 +90,7 @@ class Engine:
     def _initialize(self, key):
         def build(k):
             a, v = jax.random.split(k)
-            d = 5 * 7 * 31
+            d = self.obs_size
             return {
                 "actor": init_mlp(a, d, self.c.hidden, 6, 0.01),
                 "critic": init_mlp(v, d, self.c.hidden, 1, 1.0),
@@ -106,13 +109,21 @@ class Engine:
         states = self.reset_batch(board, jax.random.split(sub, self.c.envs))
         return Stream(key, states, j.zeros((self.c.envs, 3), j.int32))
 
-    def _act(self, w, board, s, counts, key, mask):
+    def _act(self, w, board, s, counts, key, mask, script_mode=None, donor=None):
         x = self.view(board, s)
         logits, v, h = actors(w, x)
         a = jax.random.categorical(key, logits)
-        a = self.control(
-            board, s, a, mask, counts, self.c.reference, self.c.low_ref_cap
-        )
+        if not self.use_original_policies:
+            a = self.control(
+                board, s, a, mask, counts, self.c.reference, self.c.low_ref_cap
+            )
+        if script_mode is not None:
+            helpers = jax.vmap(self.env.script, (0, None, None))(s, script_mode, board)
+            a = j.where(mask, a, helpers)
+        if donor is not None:
+            donor_logits, _, _ = actors(donor, x)
+            helpers = jax.random.categorical(jax.random.fold_in(key, 1), donor_logits)
+            a = j.where(mask, a, helpers)
         lp, ent = stats(logits, a)
         return x, a, lp, v, ent, h
 
@@ -146,42 +157,50 @@ class Engine:
             "hits": hit[-1],
         }
 
-    def _objective(self, w, x, a, old_lp, old_v, adv, ret):
+    def _objective(self, w, x, a, old_lp, old_v, adv, ret, acted):
         logits, v, _ = output(w, x)
         lp, entropy = stats(logits, a)
         ratio = j.exp(lp - old_lp)
         clip = self.c.clip
-        a_loss = -j.minimum(ratio * adv, j.clip(ratio, 1 - clip, 1 + clip) * adv).mean()
+        policy_loss = j.minimum(ratio * adv, j.clip(ratio, 1 - clip, 1 + clip) * adv)
+        policy = j.where(acted, policy_loss + self.c.entropy * entropy, 0).sum()
+        policy /= j.maximum(acted.sum(), 1)
         v_clip = old_v + j.clip(v - old_v, -clip, clip)
         v_loss = 0.5 * j.maximum(j.square(v - ret), j.square(v_clip - ret)).mean()
-        return a_loss + 0.5 * v_loss - self.c.entropy * entropy.mean()
+        return -policy + 0.5 * v_loss
 
-    @staticmethod
-    def _reward(ds, bonus, previous, shaping):
-        return (ds.sum(-1) * 20.0 + shaping * bonus)[:, None]
+    def _reward(self, ds, bonus, previous, shaping):
+        return (ds.sum(-1) * self.delivery_reward + shaping * bonus)[:, None]
 
-    def _update(self, learner, stream, board, mask, shaping):
+    def _update(self, learner, stream, board, mask, shaping, script_mode=None, donor=None):
         c = self.c
 
         def step(r, _):
             nxt, action_key, reset_key = jax.random.split(r.key, 3)
             x, a, lp, v, _, _ = self._act(
-                learner.weights, board, r.state, r.delivered, action_key, mask
+                learner.weights, board, r.state, r.delivered, action_key, mask, script_mode, donor
             )
             ns, ds, bonus, _ = self.move(board, r.state, a)
-            done = ns.time >= c.horizon
             reward = self._reward(ds, bonus, r.delivered, shaping)
-            # Every episode runs for exactly horizon ticks. Rollouts may straddle resets.
-            s = jax.lax.cond(
-                done[0],
-                lambda _: self.reset_batch(board, jax.random.split(reset_key, c.envs)),
-                lambda _: ns,
-                None,
-            )
+            reset_keys = jax.random.split(reset_key, c.envs)
+            if hasattr(self.env, "done"):
+                done = jax.vmap(self.env.done)(ns)
+                s = jax.vmap(lambda d, state, k: jax.lax.cond(
+                    d, lambda _: self.env.reset(board, k), lambda _: state, None
+                ))(done, ns, reset_keys)
+            else:
+                done = ns.time >= c.horizon
+                s = jax.lax.cond(
+                    done[0], lambda _: self.reset_batch(board, reset_keys), lambda _: ns, None,
+                )
             counts = j.where(done[:, None], 0, r.delivered + ds)
-            return Stream(nxt, s, counts), (x, a, lp, v, reward, done, ds)
+            acted = (
+                ~jax.vmap(self.env.forced_wait)(r.state)
+                if self.use_original_policies else j.ones_like(a, dtype=bool)
+            )
+            return Stream(nxt, s, counts), (x, a, lp, v, reward, done, ds, acted)
 
-        stream, (x, a, lp, v, rew, done, ds) = jax.lax.scan(
+        stream, (x, a, lp, v, rew, done, ds, acted) = jax.lax.scan(
             step, stream, None, length=c.rollout
         )
         _, last_v, _ = actors(learner.weights, self.view(board, stream.state))
@@ -198,11 +217,13 @@ class Engine:
             backward, (j.zeros_like(last_v), last_v), (rew, done, v), reverse=True
         )
         ret = adv + v
-        adv = (adv - adv.mean((0, 1), keepdims=True)) / (
-            adv.std((0, 1), keepdims=True) + 1e-8
-        )
+        n_acted = j.maximum(acted.sum((0, 1), keepdims=True), 1)
+        mean = j.where(acted, adv, 0).sum((0, 1), keepdims=True) / n_acted
+        centered = j.where(acted, adv - mean, 0)
+        var = j.square(centered).sum((0, 1), keepdims=True) / n_acted
+        adv = centered / (j.sqrt(var) + 1e-8)
         size = c.rollout * c.envs
-        data = [t.reshape((size,) + t.shape[2:]) for t in (x, a, lp, v, adv, ret)]
+        data = [t.reshape((size,) + t.shape[2:]) for t in (x, a, lp, v, adv, ret, acted)]
 
         def optimize(ls, idx):
             batch = [j.swapaxes(t[idx], 0, 1) for t in data]
@@ -212,21 +233,34 @@ class Engine:
             )
             changes, opt = jax.vmap(self.tx.update)(g, ls.optim, ls.weights)
             proposal = Learner(optax.apply_updates(ls.weights, changes), opt)
-            return select_members(mask, proposal, ls), (losses, jax.vmap(norm)(g))
+            diagnostics = (losses, jax.vmap(norm)(g))
+            if hasattr(c, "sr_window"):
+                units = j.stack([
+                    j.stack([
+                        j.linalg.norm(g[name][layer][0], axis=1) / (
+                            j.linalg.norm(ls.weights[name][layer][0], axis=1) + 1e-8
+                        ) for layer in range(2)
+                    ], axis=1) for name in ("actor", "critic")
+                ], axis=1)
+                diagnostics += (units,)
+            return select_members(mask, proposal, ls), diagnostics
 
         key, perm = jax.random.split(stream.key)
         indices = jax.vmap(lambda k: jax.random.permutation(k, size))(
             jax.random.split(perm, c.epochs)
         )
-        model, (loss, grad) = jax.lax.scan(
+        model, diagnostics = jax.lax.scan(
             optimize, learner, indices.reshape((c.epochs * c.minibatches, -1))
         )
+        loss, grad = diagnostics[:2]
         metrics = {
             "loss": loss.mean(0),
             "grad": grad.mean(0) * mask,
             "orders": ds.sum(),
             "reward": rew.mean(),
         }
+        if len(diagnostics) == 3:
+            metrics["unit_activity"] = diagnostics[2].mean(axis=0)
         if c.phase == "smoke":
             metrics["trace"] = a
         return model, stream._replace(key=key), metrics

@@ -1,11 +1,12 @@
 import argparse
 import json
+import sys
 
 from .protocol import LEVELS, ROUTES, Config, target
 from .storage import result_root
 
 
-def main():
+def legacy_main():
     p = argparse.ArgumentParser(description="MEAL three-member coordination plasticity")
     p.add_argument(
         "task",
@@ -88,4 +89,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["legacy"]:
+        del sys.argv[1]
+        legacy_main()
+    else:
+        from .v2_cli import main
+
+        main()

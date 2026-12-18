@@ -42,6 +42,21 @@ class Config:
     shuffle_early: bool = False
     target_rate: float = 0.5
     low_ref_cap: int = 1
+    sr_window: int = 16
+    rua_threshold: float = 0.25
+    ua_epsilon: float = 1e-8
+    pass_steps: int = 24
+    load_steps: int = 12
+    scoop_steps: int = 12
+
+    @property
+    def mix_marks(self):
+        mid = 128 if 128 in self.marks[1:-1] else self.marks[len(self.marks) // 2]
+        return (0, mid, self.marks[-1])
+
+    @property
+    def steps_per_update(self):
+        return self.envs * self.rollout
 
     @classmethod
     def load(cls, path):
@@ -52,8 +67,18 @@ class Config:
                 raise ValueError("Missing or duplicated protocol entries")
         if not {"S", "L"} <= set(c.histories) <= HISTORY.keys():
             raise ValueError("Include S and L. Optional histories are M and R.")
-        if c.marks[0] != 0 or len(c.marks) < 2 or tuple(sorted(c.marks)) != c.marks:
-            raise ValueError("marks must increase from zero")
+        if c.marks[0] != 0 or len(c.marks) < 3 or tuple(sorted(c.marks)) != c.marks:
+            raise ValueError("Need >=3 increasing marks from zero for two synergy windows")
+        if any(type(x) is not int or x < 1 for x in (
+            *c.marks[1:], c.sr_window, c.pass_steps, c.load_steps, c.scoop_steps
+        )):
+            raise ValueError("Invalid mark or diagnostic window")
+        if c.sr_window > min(b-a for a,b in itertools.pairwise(c.marks)):
+            raise ValueError("sr_window must fit between successive checkpoints")
+        if not (0 < c.rua_threshold <= 1 and 0 < c.ua_epsilon < 1):
+            raise ValueError("Invalid RUA threshold or UA epsilon")
+        if max(c.pass_steps, c.load_steps + 20 - 1 + c.scoop_steps) >= c.horizon:
+            raise ValueError("Leave room for the handoff windows and the scripted prefix")
         if not set(c.pairs) <= set(range(len(TARGETS))) or min(c.seeds) < 0:
             raise ValueError("Unknown pair or invalid seed")
         if (
@@ -105,6 +130,8 @@ class Config:
             "branches": n * len(self.seeds),
             "updates": steps,
             "joint_steps": steps * self.rollout * self.envs,
+            "mix_eval_steps": n // 4 * len(self.seeds) * 16 * self.episodes * self.horizon,
+            "standard_handoff_cases": n // 2 * len(self.seeds) * len(self.marks) * self.episodes * 2,
             "target_eval_steps": n
             * len(self.seeds)
             * self.episodes
