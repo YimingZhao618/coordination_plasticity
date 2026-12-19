@@ -2,6 +2,7 @@
 """Single-map history, branching, and equal-budget comparisons for V2."""
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,14 +13,19 @@ ROUTES = {
     "AB": (True, True, False),
     "ABC": (True, True, True),
 }
-CLEANING = {"alpha": (8, 2), "beta": (2, 8)}
+FAST_CLEAN = 2
+DEFAULT_SLOW_CLEAN = 16
 ARENAS = {"main": (4, 0), "pot_up": (3, 0), "pot_down_swap": (5, 1)}
 
 
-def kitchen_board(regime, linked=False, layout="main"):
+def kitchen_board(regime, linked=False, layout="main", *, slow_clean=DEFAULT_SLOW_CLEAN,
+                  progress_rewards=True):
     import jax.numpy as j
 
-    return j.array((*CLEANING[regime], linked, *ARENAS[layout]), j.int32)
+    costs = {"alpha": (slow_clean, FAST_CLEAN), "beta": (FAST_CLEAN, slow_clean)}
+    return j.array((*costs[regime], linked, *ARENAS[layout], progress_rewards), j.int32)
+
+
 HISTORIES = {
     "short": ("alpha",),
     "repeat": ("alpha",) * 20,
@@ -45,6 +51,11 @@ class V2Config:
     lr: float = 0.0003
     entropy: float = 0.01
     shaping: float = 1.0
+    slow_clean: int = DEFAULT_SLOW_CLEAN
+    progress_rewards: bool = True
+    shaping_steps: int | None = None
+    anneal_lr: bool = False
+    pilot_marks: tuple = ()
     gamma: float = 0.99
     gae: float = 0.95
     clip: float = 0.2
@@ -55,6 +66,14 @@ class V2Config:
     sr_window: int = 16
     rua_threshold: float = 0.25
     calibration_seeds: tuple = (31, 32)
+
+    def board(self, regime, linked=False, layout="main"):
+        return kitchen_board(regime, linked, layout, slow_clean=self.slow_clean,
+                             progress_rewards=self.progress_rewards)
+
+    def pilot_points(self):
+        # Always measure the starting policy and the actual last update.
+        return (0, *self.pilot_marks, self.history_updates)
 
     @classmethod
     def load(cls, path):
@@ -89,9 +108,27 @@ class V2Config:
             or len(set(c.calibration_seeds)) != len(c.calibration_seeds)
             or set(c.calibration_seeds) & set(c.seeds)):
             raise ValueError("Invalid skill marks, diagnostic window, or calibration seeds")
+        if (type(c.slow_clean) is not int or not FAST_CLEAN < c.slow_clean <= 20
+                or type(c.progress_rewards) is not bool or type(c.anneal_lr) is not bool
+                or (c.shaping_steps is not None and
+                    (type(c.shaping_steps) is not int or c.shaping_steps < 1))
+                or not math.isfinite(c.lr) or not math.isfinite(c.shaping)):
+            raise ValueError("Invalid V2 cleaning time (3..20), reward or annealing setting")
+        if (any(type(n) is not int for n in c.pilot_marks)
+                or tuple(sorted(set(c.pilot_points()))) != c.pilot_points()):
+            raise ValueError("pilot_marks must increase strictly between 0 and history_updates")
         return c
 
-    def budget(self, histories, seeds):
+    def budget(self, histories, seeds, *, pilot_only=False):
+        if pilot_only:
+            if tuple(histories) != ("short",):
+                raise ValueError("Pilot requires only the short history")
+            batch = self.envs * self.rollout
+            return dict(seeds=list(seeds), histories=["short"], pilot_only=True,
+                        updates=self.history_updates * len(seeds),
+                        joint_steps=self.history_updates * len(seeds) * batch,
+                        eval_steps_per_seed=[n * batch for n in self.pilot_points()],
+                        learning_branches=0, frozen_baselines=0)
         history = sum(len(HISTORIES[h]) for h in histories) * self.history_updates
         adaptation = len(histories) * (len(ROUTES) - 1) * self.marks[-1]
         updates = (history + adaptation) * len(seeds)

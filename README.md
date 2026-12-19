@@ -1,7 +1,43 @@
 
 # 协作可塑性实验
 
-**多场景长序列使用前 19 张历史厨房与第 20 张 V2 共同考场。** 历史图包含独立灶台、共享厨房、单台传料和两段接力四类。三套独立 PPO 网络与各自的优化器一路延续。H20 先练甲，随后在相同厨房切乙。V2 中 A、B 同时出发，各自只能看到自己的托盘状态。甲、乙的清洗时长分别为 8、2 与 2、8 步。
+**多场景长序列使用前 19 张历史厨房与第 20 张 V2 共同考场。** 历史图包含独立灶台、共享厨房、单台传料和两段接力四类。三套独立 PPO 网络与各自的优化器一路延续。H20 先练甲，随后在相同厨房切乙。V2 中 A、B 同时出发，各自只能看到自己的托盘状态。甲、乙的默认清洗时长分别为 16、2 与 2、16 步。
+
+## 先验收一张厨房
+
+先运行规则检查，再单独训练甲。以下命令在服务器项目根目录执行。单独训练的命令没有启动乙的任何分支。
+
+~~~bash
+conda activate meal
+cd ~/coordination_plasticity
+GPU=3 bash scripts/server.sh check --config configs/v2_pilot.json --out results/v2_kitchen
+GPU=3 bash scripts/server.sh plan --pilot-only --config configs/v2_pilot.json --seeds 0 --out results/v2_kitchen
+GPU=3 bash scripts/server.sh run --pilot-only --config configs/v2_pilot.json --seeds 0 --out results/v2_kitchen
+~~~
+
+- **规则检查**的 `audit/summary.csv` 比较 8 种固定脚本在甲乙的表现。每种运行 128 局，每局 400 步。另给 4 种托盘状态各 25 次标准交接机会，独立看 40 步内的交接。脚本直接读取模拟器状态，不能据此判断 IPPO 会学到什么。`audit/contrasts.csv` 同时保留持平或落后的比较。
+- **单图预实验**看 `seed0/short/history/01_alpha/pilot.csv`。每行独立评测 128 局，各检查点复用相同的评测随机数。先看每局送汤均值 `soups`、至少送出一份的对局占比 `any_soup_rate`、平均交接步数 `mean_completed_steps` 与平均清洗步数 `mean_cleaning_steps`。交接用时只统计下锅成功的样本，要一起看进入交接的次数和下锅次数。两份达标率 `orders_met_rate` 只检查基本能力，固定上台也可能达标。
+- **全零时定位**。依序查看取料 `onion_taken`、回中进入交接 `started`、首次放料 `first_placed`、取走 `accepted`、下锅 `loaded`、煮熟 `pots_ready`、装汤 `pots_plated`。这些值是全部评测局的事件总数。C 可提前取盘。`conflict_fast_rate` 分母包括所有双方托盘不一致的交接，未取走也计入分母。没有冲突时留空。互通柜允许异端取放，该字段只适合解读独立双台。
+- 训练行的 `take/start/put/recv/load/plate/scoop/serve` 为该打印区间累计次数。每个 `log/u*.json` 的 `interval_events` 保存对应区间，顶层同名事件仅为最后一次更新。`[pilot]` 行为冻结策略的评测数据。汇总随评测点写入，单练甲不用执行 report。
+- 每个评测点同时保存权重、Adam、环境和随机数。正常中断后重跑同一命令可以续跑。决定进入五分支时，用相同代码、配置、种子和输出路径，将 `--pilot-only` 换为 `--history short` 即可复用甲的终点。甲单独结束时不会写入五分支完成标记。
+
+### 规则和参数的依据
+
+地图仍是三条通道、两个等距交接台。A 自己的操作权限图标示当前出料口，B 和 C 看不到 A 本轮取料位置。双方从中央同时出发，谁都可以先走，也都能走上下两侧。托盘不匹配会花时间，选错仍然能交接。甲中错用 A 的托盘代价高，乙中错用 B 的托盘代价高。16 步是本项目的对照设置，改为 `slow_clean: 8` 可单独比较旧清洗时间。
+
+| 事件 | 初始共享辅助奖励 |
+|---|---:|
+| A 拿到洋葱、带回中央、首次放到任一台 | 每项 +1 |
+| B 接走洋葱、下锅 | +1、+3 |
+| C 取盘、装汤 | +1、+5 |
+
+每颗洋葱只能获得一次首次放置奖。选台、跟随、等待和反复拿放没有额外奖励。每送一份汤得到的 20 分始终保留。评测只计真实交付。将 JSON 中的 `progress_rewards` 改为 `false` 仅保留下锅和装汤辅助奖励。将 `shaping` 设为 0 可关闭全部辅助奖励。比较时固定其他设置，每份配置保留独立指纹。仅还原清洗时间和奖励无法完全复原旧版输入。
+
+`configs/v2_pilot.json` 专用于单图参数校准。每段 610 次更新，每次 64 个环境各 256 步，共 9,994,240 个联合环境步。每轮 4 个 epoch，每个 epoch 16 个小批。学习率从 0.0005 按每段更新进度线性下降，末轮为初始值的 1/610。辅助奖励按每轮开始时已采集的环境步数计算，约 500 万步归零，第 307 次更新起完全关闭。跨检查点不重启衰减。每次切换任务重新开始该段的学习率和奖励时间表。默认短检查、七项实验的旧预算和 smoke 的步数没有放大，切勿将它们当成这份预实验配置。
+
+批量与优化参数参考 [JaxMARL 表 6](https://papers.nips.cc/paper_files/paper/2024/file/5aee125f052c90e326dcf6f380df94f6-Paper-Datasets_and_Benchmarks_Track.pdf#page=25)，预算和辅助奖励时长参考 [OvercookedV2 表 4](https://arxiv.org/pdf/2503.17821#page=28)，共享中间奖励参考 [MEAL 附录 N](https://raw.githubusercontent.com/mlresearch/v306/main/assets/tomilin26a/tomilin26a.pdf#page=30)。交接细分奖励、清洗时间以及达标线由本项目设置。脚本表现与学习结果分开报告。
+
+[本地规则检查的 32 行结果](verification/v2_tray_check.csv) 覆盖两种清洗时间、甲乙和八个脚本。
 
 ## 七项实验
 

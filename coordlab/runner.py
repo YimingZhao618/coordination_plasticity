@@ -91,29 +91,55 @@ def measure(e, model, board, rng, route, path):
     return summary
 
 
+def schedule_scales(c, n, end):
+    """Use the start of rollout n for both learning rate and shaping."""
+    elapsed = (n - 1) * c.envs * c.rollout
+    horizon = getattr(c, "shaping_steps", None)
+    fraction = elapsed / horizon if horizon else (n - 1) / max(1, end - 1)
+    lr = 1 - (n - 1) / end if getattr(c, "anneal_lr", False) else 1.
+    return np.float32(c.shaping * max(0., 1 - fraction)), np.float32(lr)
+
+
 def advance(e, board, model, stream, start, stop, end, route, progress, label, log,
             *, update_mask=None, script_mode=None, donor=None, activity_window=None):
     c = e.c
     mask = mask_for(route) if update_mask is None else update_mask
+    event_names = getattr(e.env, "event_names", ())
+    interval = {}
+    since = start
     for n in range(start + 1, stop + 1):
-        scale = np.float32(c.shaping * (1 - (n - 1) / max(1, end - 1)))
-        model, stream, metrics = e.update(model, stream, board, mask, scale, script_mode, donor)
+        scale, lr_scale = schedule_scales(c, n, end)
+        model, stream, metrics = e.update(model, stream, board, mask, scale, script_mode, donor, lr_scale)
+        if event_names:
+            for name in (*event_names, "orders"):
+                interval[name] = interval.get(name, 0) + metrics[name]
         progress.done += 1
         if activity_window is not None:
             activity_window.append(np.asarray(metrics['unit_activity']))
         if n == 1 or n % c.log_every == 0 or n == stop:
-            m = jax.device_get(metrics)
+            m, totals = jax.device_get((metrics, interval))
+            totals = {k: int(v) for k, v in totals.items()}
             if not all(np.isfinite(x).all() for x in m.values()):
                 raise FloatingPointError(label + " invalid loss or gradient")
             dump(
                 log / f"u{n:05}.json",
                 dict(
                     update=n,
-                    shaping=float(scale),
+                    shaping=float(scale), lr=float(lr_scale * c.lr),
+                    interval_start=since + 1, interval_events=totals,
                     **{a: x.tolist() for a, x in m.items() if a != 'unit_activity'},
                 ),
             )
-            progress.print(f"{label} {n}/{end}")
+            details = ""
+            if totals:
+                details = (f" u{since+1}-{n} take={totals['onion_taken']} "
+                           f"start={totals['started']} put={totals['first_placed']} "
+                           f"recv={totals['accepted']} load={totals['loaded']} "
+                           f"plate={totals['plate_taken']} scoop={totals['scooped']} "
+                           f"serve={totals['orders']} shape={scale:.3f} lr={lr_scale*c.lr:.2g}")
+            progress.print(f"{label} {n}/{end}{details}")
+            interval = {}
+            since = n
     return model, stream
 
 

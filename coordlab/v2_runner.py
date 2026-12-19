@@ -15,9 +15,9 @@ from .metrics import network_rows, threshold
 from .runner import Progress, advance, key
 from .storage import csv_file, dump, fingerprint, hashes, load, put, read_state, save_state
 from .v2_kitchen import SCRIPT_NAMES, TRACE_FIELDS, V2Kitchen
-from .v2_protocol import CLEANING, HISTORIES, ROUTES, kitchen_board
+from .v2_protocol import HISTORIES, ROUTES
 
-WINDOWS = (16, 18, 20, 24)
+WINDOWS = (16, 18, 20, 24, 32, 40)
 STANDARD_STEPS = 40
 
 
@@ -134,6 +134,7 @@ def records(trace, standard):
 def summarize(served, trace, standard, regime, orders):
     onions = list(records(trace, standard))
     soup_counts = served.sum(axis=1)
+    events = {k: int(trace[:, :, TRACE_FIELDS.index(k)].sum()) for k in V2Kitchen.event_names}
     plating_wait, serving_wait = [], []
     for episode, ticks in enumerate(trace):
         ready = np.flatnonzero(ticks[:, TRACE_FIELDS.index("soup_ready")])
@@ -151,8 +152,15 @@ def summarize(served, trace, standard, regime, orders):
     eligible = {
         str(n): [r for r in onions if r["age"] >= n or r["loaded"]] for n in WINDOWS
     }
+    fast = sum(r["pickup_side"] == r[fast_side] for r in conflicts)
     return {
+        **events,
+        "episodes": len(served),
         "soups": float(soup_counts.mean()),
+        "return_unshaped": float(20 * soup_counts.mean()),
+        "any_soup_rate": float((soup_counts > 0).mean()),
+        "start_rate": float((trace[:, :, TRACE_FIELDS.index("started")].any(1)).mean())
+                      if not standard else 1.0,
         "orders_met_rate": float(hits[:, -1].mean()),
         "first_order_threshold_step": [
             int(r.argmax() + 1) if r[-1] else None for r in hits
@@ -170,7 +178,9 @@ def summarize(served, trace, standard, regime, orders):
             if any(r["pickup_side"] >= 0 for r in onions) else None
         ),
         "conflicts": len(conflicts),
-        "conflict_fast": sum(r["pickup_side"] == r[fast_side] for r in conflicts),
+        "conflict_fast": fast,
+        "conflict_fast_rate": fast / len(conflicts) if conflicts else None,
+        "conflict_loaded": sum(r["loaded"] for r in conflicts),
         "conflict_slow": sum(
             r["pickup_side"] >= 0 and r["pickup_side"] != r[fast_side] for r in conflicts
         ),
@@ -200,8 +210,8 @@ def measure(evaluator, weights, regime, rng, path, with_standard=True, *,
             board=None, mask=None, script_mode=None, donor=None):
     if not all(np.isfinite(x).all() for x in jax.device_get(jax.tree.leaves(weights))):
         raise FloatingPointError("Nonfinite policy parameters")
-    board = kitchen_board(regime) if board is None else board
     c = evaluator.c
+    board = c.board(regime) if board is None else board
     result = save_evaluation(
         path, evaluator.policy_rollout(board, rng, weights, False, mask, script_mode, donor), False, regime, c.orders
     )
@@ -238,20 +248,73 @@ def audit(c, root):
     # The design uses 128 matched full episodes regardless of training eval size.
     evaluator = Evaluator(replace(c, episodes=128), V2Kitchen())
     scores = []
-    for regime, costs in CLEANING.items():
-        board = j.array(costs)
+    for regime in ("alpha", "beta"):
+        board = c.board(regime)
         for i, name in enumerate(SCRIPT_NAMES):
             folder = root / "audit" / regime / name
             rng = key(41)
             stats = save_evaluation(
                 folder, evaluator.script_rollout(board, rng, i, False), False, regime, c.orders
             )
-            save_evaluation(folder / "standard", evaluator.script_rollout(board, rng, i, True),
-                            True, regime, c.orders)
-            row = {k: stats[k] for k in ("soups", "mean_completed_steps", "unfinished")}
+            standard = save_evaluation(folder / "standard", evaluator.script_rollout(board, rng, i, True),
+                                       True, regime, c.orders)
+            row = {k: stats[k] for k in ("soups", "orders_met_rate", "mean_completed_steps",
+                                         "mean_cleaning_steps", "unfinished")}
+            row["standard_conflict_fast_rate"] = standard["conflict_fast_rate"]
+            row["standard_loaded"] = standard["loaded"]
             scores.append(dict(regime=regime, script=name, **row))
             print(regime, name, row, flush=True)
     csv_file(root / "audit" / "summary.csv", scores)
+    contrasts = []
+    for regime, preferred, other in (("alpha", "follow_a", "follow_b"),
+                                     ("beta", "follow_b", "follow_a")):
+        table = {r["script"]: r for r in scores if r["regime"] == regime}
+        ref = table[preferred]
+        if ref["standard_loaded"] != 100 or ref["soups"] <= 0 or table["both_wait"]["soups"]:
+            raise RuntimeError(f"{regime}: check scripted handoff and delivery")
+        for baseline in ("fixed_upper", "fixed_lower", "alternate", "own_ready", "follow_first", other):
+            diff = ref["soups"] - table[baseline]["soups"]
+            contrasts.append(dict(regime=regime, reference=preferred, baseline=baseline,
+                                  soup_difference=diff, strictly_higher=diff > 0))
+            if diff <= 0:
+                print(f"[audit] {regime}: {preferred} does not beat {baseline} on soups")
+    csv_file(root / "audit" / "contrasts.csv", contrasts)
+
+
+def pilot_stage(e, evaluator, model, stream, seed, regime, path, progress):
+    """One uninterrupted schedule; each checkpoint can resume with the same RNG and Adam state."""
+    c = e.c
+    board = c.board(regime)
+    rows = []
+    last = 0
+    for n in c.pilot_points():
+        point = path / f"u{n:05}"
+        checkpoint = point / "state.msgpack"
+        if checkpoint.exists():
+            model, stream = read_state(checkpoint, (model, stream))
+            progress.skipped += n - last
+        else:
+            model, stream = advance(e, board, model, stream, last, n, c.history_updates,
+                                    "J", progress, f"pilot seed{seed} {regime}", path / "log")
+            save_state(checkpoint, (model, stream))
+        summary = point / "eval" / "summary.json"
+        if summary.exists():
+            data = load(summary)
+        else:
+            data = measure(evaluator, model.weights, regime, key(seed, 2), point / "eval",
+                           False, board=board)
+        rows.append(dict(seed=seed, regime=regime, update=n, joint_steps=n*c.envs*c.rollout,
+                         soups=data["soups"], orders_met_rate=data["orders_met_rate"],
+                         **process_fields(data)))
+        csv_file(path / "pilot.csv", rows)
+        print(f"[pilot] {regime} u{n} steps={rows[-1]['joint_steps']:,} "
+              f"soups={data['soups']:.3f} any={data['any_soup_rate']:.1%} "
+              f"target={data['orders_met_rate']:.1%} take={data['onion_taken']} "
+              f"start={data['started']} put={data['first_placed']} recv={data['accepted']} "
+              f"load={data['loaded']} ready={data['pots_ready']} "
+              f"plate={data['plate_taken']} scoop={data['pots_plated']}", flush=True)
+        last = n
+    return model, stream
 
 
 def train_history(e, evaluator, initial, seed, history, folder, progress, swap_roles=False):
@@ -261,17 +324,20 @@ def train_history(e, evaluator, initial, seed, history, folder, progress, swap_r
                      for x in HISTORIES[history])
     for stage, regime in enumerate(schedule, 1):
         path = folder / "history" / f"{stage:02d}_{regime}"
-        stream = e.start(j.array(CLEANING[regime]), key(seed, 1, 20 - len(schedule) + stage))
+        stream = e.start(c.board(regime), key(seed, 1, 20 - len(schedule) + stage))
         checkpoint = path / "state.msgpack"
         if checkpoint.exists():
             model, _ = read_state(checkpoint, (model, stream))
             progress.skipped += c.history_updates
             continue
-        model, stream = advance(
-            e, j.array(CLEANING[regime]), model, stream, 0, c.history_updates,
-            c.history_updates, "J", progress, f"seed {seed} {history} {stage}/{len(schedule)} {regime}",
-            path / "log",
-        )
+        if history == "short":
+            model, stream = pilot_stage(e, evaluator, model, stream, seed, regime, path, progress)
+        else:
+            model, stream = advance(
+                e, c.board(regime), model, stream, 0, c.history_updates,
+                c.history_updates, "J", progress, f"seed {seed} {history} {stage}/{len(schedule)} {regime}",
+                path / "log",
+            )
         save_state(checkpoint, (model, stream))
     previous = schedule[-1]
     measure(evaluator, model.weights, previous, key(seed, 2), folder / f"before_{previous}", False)
@@ -282,7 +348,7 @@ def adapt(e, evaluator, entry, seed, path, name, progress, *, regime="beta",
           linked=False, layout="main", active=None, helper=None, donor=None,
           previous="alpha", standard=True):
     c = e.c
-    board = kitchen_board(regime, linked, layout)
+    board = c.board(regime, linked, layout)
     original = hashes(entry)
     mask = ROUTES[name] if active is None else active
     stream = e.start(board, key(seed, 3))
@@ -310,13 +376,13 @@ def adapt(e, evaluator, entry, seed, path, name, progress, *, regime="beta",
             print(f"[eval] {path.parent.parent.name} {path.parent.name}/{name} u{n} "
                   f"soups={score['soups']:.2f} rate={score['orders_met_rate']:.3f}", flush=True)
             if any(mask):
-                fau = np.asarray(evaluator.activations(kitchen_board('alpha'), model.weights))
+                fau = np.asarray(evaluator.activations(c.board('alpha'), model.weights))
                 ua = np.mean(window, axis=0) if window else None
                 rows = network_rows(fau, ua, mask, replace(c, sr_window=len(window) or c.sr_window), n)
                 csv_file(point / "network.csv", rows)
             if previous != regime and n in {0, c.marks[len(c.marks) // 2], c.marks[-1]}:
                 measure(evaluator, model.weights, previous, key(seed, 2), point / previous, False,
-                        board=kitchen_board(previous, linked, layout))
+                        board=c.board(previous, linked, layout))
         current = hashes(model)
         if (n == 0 and original != current) or any(
             not train and before != after for train, before, after in zip(mask, original, current)
@@ -329,7 +395,8 @@ def adapt(e, evaluator, entry, seed, path, name, progress, *, regime="beta",
     return model
 
 def habit_records(e, evaluator, entry, seed, path, previous, target):
-    before = jax.device_get(evaluator.habit_rollout(kitchen_board(previous), key(seed, 73),
+    c = e.c
+    before = jax.device_get(evaluator.habit_rollout(c.board(previous), key(seed, 73),
                                                    entry.weights))[1]
     fields = ("first_drop", "first_side_b")
     old = list(records(before, True))
@@ -338,9 +405,9 @@ def habit_records(e, evaluator, entry, seed, path, previous, target):
         marks = (0,) if route == "frozen" else e.c.marks
         for n in marks:
             point = path / route / f"u{n:05}"
-            template = (entry, e.start(kitchen_board(target), key(seed, 3)))
+            template = (entry, e.start(c.board(target), key(seed, 3)))
             model, _ = read_state(point / "state.msgpack", template)
-            trace = jax.device_get(evaluator.habit_rollout(kitchen_board(target), key(seed, 73),
+            trace = jax.device_get(evaluator.habit_rollout(c.board(target), key(seed, 73),
                                                           model.weights))[1]
             current = list(records(trace, True))
             for ready_a, ready_b in ((0, 1), (1, 0)):
@@ -361,13 +428,22 @@ def habit_records(e, evaluator, entry, seed, path, previous, target):
     csv_file(path / "habit.csv", rows)
 
 
-def run(c, root, seeds, histories, swap_roles=False):
+def process_fields(data):
+    return {k: data[k] for k in (
+        "episodes", "any_soup_rate", "onion_taken", "start_rate", "started",
+        "first_placed", "accepted", "loaded", "pots_ready", "plate_taken", "pots_plated",
+        "mean_completed_steps", "mean_cleaning_steps", "conflicts", "conflict_fast_rate",
+        "conflict_not_picked_up",
+    )}
+
+
+def run(c, root, seeds, histories, swap_roles=False, *, pilot_only=False):
     print("JAX", jax.__version__, jax.devices(), flush=True)
     root.mkdir(parents=True, exist_ok=True)
     dump(root / "config.json", asdict(c))
     e = Engine(c, V2Kitchen())
     evaluator = Evaluator(c, e.env)
-    progress = Progress(c.budget(histories, seeds)["updates"], c)
+    progress = Progress(c.budget(histories, seeds, pilot_only=pilot_only)["updates"], c)
     previous, target = ('beta', 'alpha') if swap_roles else ('alpha', 'beta')
     for seed in seeds:
         folder = root / f"seed{seed}"
@@ -381,12 +457,15 @@ def run(c, root, seeds, histories, swap_roles=False):
                 schedule = HISTORIES[history]
                 path = folder / history
                 if (path / "complete.json").exists():
-                    progress.skipped += len(schedule) * c.history_updates + 4 * c.marks[-1]
+                    progress.skipped += len(schedule) * c.history_updates + (0 if pilot_only else 4 * c.marks[-1])
                     continue
                 dump(path / "manifest.json", {"schedule": [("alpha" if x == "beta" else "beta")
                         if swap_roles else x for x in schedule], "routes": ROUTES,
                                              "fingerprint": fingerprint(c), "seed": seed})
                 model = train_history(e, evaluator, initial, seed, history, path, progress, swap_roles)
+                if pilot_only:
+                    print("Pilot CSV", path / "history" / f"01_{previous}" / "pilot.csv", flush=True)
+                    continue
                 for name in ROUTES:
                     adapt(e, evaluator, model, seed, path / name, name, progress,
                           regime=target, previous=previous)
@@ -394,7 +473,7 @@ def run(c, root, seeds, histories, swap_roles=False):
                 dump(path / "complete.json", {"seed": seed, "history": history})
         finally:
             lock.unlink()
-    progress.print("finished")
+    progress.print("finished pilot" if pilot_only else "finished")
 
 
 def report(c, root, seeds, histories, swap_roles=False):
@@ -417,7 +496,7 @@ def report(c, root, seeds, histories, swap_roles=False):
                     data = load(point / target / "summary.json")
                     row = dict(seed=seed, history=history, route=route, update=n, train_regime=previous, test_regime=target,
                                joint_steps=n * c.envs * c.rollout, beta_soups=data["soups"],
-                               beta_rate=data["orders_met_rate"])
+                               beta_rate=data["orders_met_rate"], **process_fields(data))
                     if (point / previous / "summary.json").exists():
                         row["alpha_soups"] = load(point / previous / "summary.json")["soups"]
                     else:

@@ -10,6 +10,7 @@ from .full_runner import SETUPS
 from .metrics import auc_loss_summary, threshold
 from .report import area, block_summary
 from .storage import csv_file, load
+from .v2_runner import process_fields
 
 
 def summarize_curve(marks, values, field):
@@ -29,6 +30,7 @@ def rows_for(c, path, route, regime, meta, curves):
         curves.append(dict(
             **info, update=mark, regime=regime, soups=value["soups"], rate=value["orders_met_rate"],
             completed_steps=value["mean_completed_steps"], unfinished=value["unfinished"],
+            **process_fields(value),
         ))
     auc, initial, final = summarize_curve(marks, values, "orders_met_rate")
     soups, soup_initial, soup_final = summarize_curve(marks, values, "soups")

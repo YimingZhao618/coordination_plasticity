@@ -172,7 +172,7 @@ class Engine:
     def _reward(self, ds, bonus, previous, shaping):
         return (ds.sum(-1) * self.delivery_reward + shaping * bonus)[:, None]
 
-    def _update(self, learner, stream, board, mask, shaping, script_mode=None, donor=None):
+    def _update(self, learner, stream, board, mask, shaping, script_mode=None, donor=None, lr_scale=1.0):
         c = self.c
 
         def step(r, _):
@@ -180,7 +180,10 @@ class Engine:
             x, a, lp, v, _, _ = self._act(
                 learner.weights, board, r.state, r.delivered, action_key, mask, script_mode, donor
             )
-            ns, ds, bonus, _ = self.move(board, r.state, a)
+            ns, ds, bonus, events = self.move(board, r.state, a)
+            counts_step = None
+            if hasattr(self.env, "event_indices"):
+                counts_step = events[:, j.array(self.env.event_indices)].sum(axis=0)
             reward = self._reward(ds, bonus, r.delivered, shaping)
             reset_keys = jax.random.split(reset_key, c.envs)
             if hasattr(self.env, "done"):
@@ -198,9 +201,9 @@ class Engine:
                 ~jax.vmap(self.env.forced_wait)(r.state)
                 if self.use_original_policies else j.ones_like(a, dtype=bool)
             )
-            return Stream(nxt, s, counts), (x, a, lp, v, reward, done, ds, acted)
+            return Stream(nxt, s, counts), (x, a, lp, v, reward, done, ds, acted, counts_step)
 
-        stream, (x, a, lp, v, rew, done, ds, acted) = jax.lax.scan(
+        stream, (x, a, lp, v, rew, done, ds, acted, events) = jax.lax.scan(
             step, stream, None, length=c.rollout
         )
         _, last_v, _ = actors(learner.weights, self.view(board, stream.state))
@@ -232,6 +235,9 @@ class Engine:
                 ls.weights, *batch
             )
             changes, opt = jax.vmap(self.tx.update)(g, ls.optim, ls.weights)
+            # Scale Adam's parameter step, not its moments. The schedule is
+            # indexed by the rollout number within this task, even on resume.
+            changes = jax.tree.map(lambda u: u * lr_scale, changes)
             proposal = Learner(optax.apply_updates(ls.weights, changes), opt)
             diagnostics = (losses, jax.vmap(norm)(g))
             if hasattr(c, "sr_window"):
@@ -259,6 +265,8 @@ class Engine:
             "orders": ds.sum(),
             "reward": rew.mean(),
         }
+        if events is not None:
+            metrics.update(dict(zip(self.env.event_names, events.sum(0), strict=True)))
         if len(diagnostics) == 3:
             metrics["unit_activity"] = diagnostics[2].mean(axis=0)
         if c.phase == "smoke":

@@ -16,6 +16,8 @@ def main():
     parser.add_argument("--out", default="results")
     parser.add_argument("--seeds", type=int, nargs="+")
     parser.add_argument("--history", nargs="+", choices=tuple(HISTORIES))
+    parser.add_argument("--pilot-only", action="store_true",
+                        help="Train only the initial short kitchen; no adaptation branches")
     parser.add_argument("--experiment-seven", action="store_true",
                         help="Include all four V2 histories")
     parser.add_argument("--suite", action="store_true", help="Run the multi-map protocol and its controls")
@@ -25,6 +27,11 @@ def main():
     parser.add_argument("--swap-roles", action="store_true", help="Reverse alpha and beta for experiment seven")
     parser.add_argument("--require-gpu", action="store_true")
     args = parser.parse_args()
+    if args.pilot_only:
+        if (args.suite or args.experiment_seven or args.history not in (None, ["short"])
+                or args.task not in ("plan", "run")):
+            parser.error("--pilot-only works with run/plan on the short history alone")
+        args.config = args.config or "configs/v2_pilot.json"
     c = V2Config.load(args.config)
     seeds = tuple(args.seeds or c.seeds)
     if set(seeds) - set(c.seeds) or len(seeds) != len(set(seeds)):
@@ -52,7 +59,7 @@ def main():
             from .full_runner import budget
             plans["multi"] = budget(c, groups, seeds, setups, args.real_helpers)
         if not args.suite or args.experiment_seven:
-            plans["single"] = c.budget(histories, seeds)
+            plans["single"] = c.budget(histories, seeds, pilot_only=args.pilot_only)
         print(json.dumps(plans, indent=2))
         return
 
@@ -74,7 +81,7 @@ def main():
             from .full_runner import fit
             fit(c, root, seeds, groups, setups, args.real_helpers)
         if not args.suite or args.experiment_seven:
-            run(c, root, seeds, histories, swap_roles=args.swap_roles)
+            run(c, root, seeds, histories, swap_roles=args.swap_roles, pilot_only=args.pilot_only)
     elif args.task == "report":
         if args.suite:
             from .full_report import report_suite

@@ -18,7 +18,7 @@ from .personal_kitchen import PersonalKitchen
 from .runner import Progress, advance, key
 from .storage import csv_file, dump, fingerprint, hashes, load, read_state, save_state
 from .v2_kitchen import V2Kitchen
-from .v2_protocol import ARENAS, ROUTES, kitchen_board
+from .v2_protocol import ARENAS, ROUTES
 from .v2_runner import Evaluator, adapt, measure
 
 SCRIPT_ROUTES = {
@@ -192,7 +192,7 @@ def personal_tests(engine, evaluation, entry, c, seed, path, progress, layout):
 
 
 def get_branch(engine, entry, seed, root, n, regime, linked=False, layout="main"):
-    template = (entry, engine.start(kitchen_board(regime, linked, layout), key(seed, 3)))
+    template = (entry, engine.start(engine.c.board(regime, linked, layout), key(seed, 3)))
     return read_state(root / f"u{n:05}" / "state.msgpack", template)[0]
 
 
@@ -210,7 +210,7 @@ def recombine(engine, evaluator, entry, seed, path, target, linked, layout):
         weights = combine(frames)
         result = measure(evaluator, weights, target, key(seed, 4),
                          path / "F" / f"u{n:05}" / target, False,
-                         board=kitchen_board(target, linked, layout))
+                         board=engine.c.board(target, linked, layout))
         if n == 0:
             original = load(path / "ABC" / "u00000" / target / "summary.json")
             if (result["soups"], result["orders_met_rate"]) != (
@@ -232,7 +232,7 @@ def synergy(engine, evaluator, entry, seed, path, regime, linked, layout):
             weights = combine([new if x else old for x in swap])
             data = measure(evaluator, weights, regime, key(seed, 4),
                            path / "synergy" / f"{lo}_{hi}" / label, False,
-                           board=kitchen_board(regime, linked, layout))
+                           board=engine.c.board(regime, linked, layout))
             values[label] = data["soups"]
         dump(path / "synergy" / f"{lo}_{hi}" / "summary.json",
              dict(scores=values, **interactions(values)))
@@ -240,7 +240,7 @@ def synergy(engine, evaluator, entry, seed, path, regime, linked, layout):
 
 def load_donors(c, engine, root, layout, regime, linked):
     out = []
-    board = kitchen_board(regime, linked, layout)
+    board = c.board(regime, linked, layout)
     setup = f"{layout}_{regime}_{int(linked)}"
     for seed in c.calibration_seeds[:2]:
         parent = root / "calibration" / setup / f"seed{seed}" / "ABC"
@@ -323,7 +323,7 @@ def fit(c, root, seeds, groups, setups, real_helpers=False):
                     layout, previous, target = SETUPS[cfg]
                     for linked in (False, True):
                         path = location / cfg / ("weak" if linked else "strong")
-                        board = kitchen_board(previous, linked, layout)
+                        board = c.board(previous, linked, layout)
                         if not (path / "H20" / "before" / "summary.json").exists():
                             measure(evaluation, model.weights, previous, key(seed, 2),
                                     path / "H20" / "before", False, board=board)
@@ -361,7 +361,7 @@ def fit(c, root, seeds, groups, setups, real_helpers=False):
                                                    mark, target, False, layout)
                                 measure(evaluation, frame.weights, target, key(seed, 4),
                                         path / "release_same_counter" / f"u{mark:05}", True,
-                                        board=kitchen_board(target, True, layout))
+                                        board=c.board(target, True, layout))
                             adapt(team_engine, evaluation, entry, seed, path / "stay", "ABC",
                                   progress, regime=previous, layout=layout,
                                   previous=previous, standard=False)

@@ -1,0 +1,20 @@
+{
+  "phase": "v2_pilot",
+  "seeds": [0, 1, 2],
+  "history_updates": 610,
+  "pilot_marks": [32, 61, 122, 183, 244, 305, 366, 427, 488, 549],
+  "marks": [0, 32, 61, 122, 183, 244, 305, 366, 427, 488, 549, 610],
+  "envs": 64,
+  "rollout": 256,
+  "episodes": 128,
+  "orders": 2,
+  "hidden": 64,
+  "lr": 0.0005,
+  "anneal_lr": true,
+  "epochs": 4,
+  "minibatches": 16,
+  "shaping_steps": 5000000,
+  "slow_clean": 16,
+  "progress_rewards": true,
+  "log_every": 10
+}

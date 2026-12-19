@@ -33,6 +33,7 @@ TRACE_FIELDS = (
     "first_move_a", "first_move_b", "first_arrival_a", "first_arrival_b",
     "first_side_a", "first_side_b", "pickup_side", "cleaning",
     "reroute_a", "reroute_b", "replaced_onion", "first_drop", "soup_ready", "scooped",
+    "onion_taken", "first_placed", "accepted", "plate_taken",
 )
 
 SCRIPT_NAMES = (
@@ -85,6 +86,10 @@ def navigate(row, direction, goal, facing):
 
 class V2Kitchen:
     obs_size = OBS_SIZE
+    # All are single-tick events, not state flags or cumulative counters.
+    event_names = ("onion_taken", "started", "first_placed", "accepted", "loaded",
+                   "soup_ready", "plate_taken", "scooped")
+    event_indices = tuple(TRACE_FIELDS.index(name) for name in event_names)
 
     def reset(self, board, key):
         del board
@@ -141,7 +146,12 @@ class V2Kitchen:
         progress = j.zeros((9, 7)).at[pot, 4].set(
             j.where(s.onions == 3, s.cooking, 23 - s.onions) / 23.0
         )
-        allowed = j.zeros((3, 9, 7), bool).at[0, j.array([2, 6]), 0].set(True)
+        allowed = j.zeros((3, 9, 7), bool)
+        # Only A sees the currently dispensing tile. Keep B and C blind to
+        # the source and to A's pre-transfer route. No suggested counter.
+        allowed = allowed.at[0, j.array([2, 6]), 0].set(
+            prep & (s.holding[0] == 0) & (j.arange(2) == s.source)
+        )
         allowed = allowed.at[:2, j.array([1, 7]), 2].set(True)
         allowed = allowed.at[1:, pot, 4].set(True)
         allowed = allowed.at[2, plate, 6].set(True).at[2, goal, 6].set(True)
@@ -149,7 +159,7 @@ class V2Kitchen:
         return encode(
             tiles, walls, counter, progress, position, dirs, s.holding, allowed,
             j.array([s.ready[0], s.ready[1], -1]),
-            j.array([s.lock[0] / 6, (s.lock[1] + s.clean_left) / 14, 0.0]),
+            j.array([s.lock[0] / 6, (s.lock[1] + s.clean_left) / 28, 0.0]),
             j.array([j.where(prep, (s.source + 1) / 2.0, 0), 0, 0]),
             j.zeros(3), own_positions=j.stack((j.array(LANES), s.row), axis=-1),
             own_dirs=s.direction,
@@ -249,13 +259,21 @@ class V2Kitchen:
             key=j.where(loaded, next_key, s.key),
         )
         ns = jax.lax.cond(starts, lambda st: self._begin(st, ready), lambda st: st, ns)
+        # Depositing, withdrawing and re-depositing the same onion cannot
+        # collect another placement bonus. Pickup counts immediately, even
+        # when the other tray must be cleaned before B can carry the onion.
+        first_put = put & (s.first_drop < 0)
+        progress = take.astype(j.float32) + starts + first_put + pickup + get_plate
+        enabled = board[5] if board.shape[0] >= 6 else True
+        bonus = 3.0 * loaded + 5.0 * scoop + enabled * progress
         data = j.concatenate((
             j.array([starts, loaded, j.where(starts, 0, elapsed)], j.int32), ns.ready,
             ns.first_move, ns.first_arrival, ns.first_side,
             j.array([ns.pickup_side, ns.cleaning]), ns.reroute,
             j.array([ns.replaced_onion, ns.first_drop, (s.cooking == 1), scoop]),
+            j.array([take, first_put, pickup, get_plate], j.int32),
         ))
-        return ns, j.array([0, 0, serve], j.int32), 3.0 * loaded + 5.0 * scoop, data
+        return ns, j.array([0, 0, serve], j.int32), bonus, data
 
     def script(self, s, mode, board=None):
         """Each scripted member uses its own tray and public positions."""
