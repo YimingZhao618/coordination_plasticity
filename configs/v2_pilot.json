@@ -15,6 +15,6 @@
   "minibatches": 16,
   "shaping_steps": 5000000,
   "slow_clean": 16,
-  "progress_rewards": true,
+  "reward_mode": "meal",
   "log_every": 10
 }

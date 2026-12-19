@@ -3,7 +3,7 @@
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 from pathlib import Path
 
 ROUTES = {
@@ -13,17 +13,32 @@ ROUTES = {
     "AB": (True, True, False),
     "ABC": (True, True, True),
 }
+# Board slot 5 used to carry the boolean progress_rewards flag.
+REWARD_MODES = {"basic": 0, "progress": 1, "meal": 2}
+
+
+def resolve_reward_mode(reward_mode, progress_rewards):
+    if progress_rewards is not None:
+        if type(progress_rewards) is not bool:
+            raise ValueError("Legacy progress_rewards must be boolean")
+        return "progress" if progress_rewards else "basic"
+    if reward_mode not in REWARD_MODES:
+        raise ValueError(f"Unknown reward_mode: {reward_mode}")
+    return reward_mode
+
+
 FAST_CLEAN = 2
 DEFAULT_SLOW_CLEAN = 16
 ARENAS = {"main": (4, 0), "pot_up": (3, 0), "pot_down_swap": (5, 1)}
 
 
 def kitchen_board(regime, linked=False, layout="main", *, slow_clean=DEFAULT_SLOW_CLEAN,
-                  progress_rewards=True):
+                  reward_mode="meal", progress_rewards=None):
     import jax.numpy as j
 
     costs = {"alpha": (slow_clean, FAST_CLEAN), "beta": (FAST_CLEAN, slow_clean)}
-    return j.array((*costs[regime], linked, *ARENAS[layout], progress_rewards), j.int32)
+    mode = resolve_reward_mode(reward_mode, progress_rewards)
+    return j.array((*costs[regime], linked, *ARENAS[layout], REWARD_MODES[mode]), j.int32)
 
 
 HISTORIES = {
@@ -52,7 +67,8 @@ class V2Config:
     entropy: float = 0.01
     shaping: float = 1.0
     slow_clean: int = DEFAULT_SLOW_CLEAN
-    progress_rewards: bool = True
+    reward_mode: str = "meal"
+    progress_rewards: InitVar[bool | None] = None
     shaping_steps: int | None = None
     anneal_lr: bool = False
     pilot_marks: tuple = ()
@@ -67,9 +83,13 @@ class V2Config:
     rua_threshold: float = 0.25
     calibration_seeds: tuple = (31, 32)
 
+    def __post_init__(self, progress_rewards):
+        mode = resolve_reward_mode(self.reward_mode, progress_rewards)
+        object.__setattr__(self, "reward_mode", mode)
+
     def board(self, regime, linked=False, layout="main"):
         return kitchen_board(regime, linked, layout, slow_clean=self.slow_clean,
-                             progress_rewards=self.progress_rewards)
+                             reward_mode=self.reward_mode)
 
     def pilot_points(self):
         # Always measure the starting policy and the actual last update.
@@ -80,6 +100,8 @@ class V2Config:
         if path is None:
             return cls()
         data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        if "progress_rewards" in data and "reward_mode" in data:
+            raise ValueError("Use only one of reward_mode or legacy progress_rewards")
         c = cls(**{key: tuple(value) if isinstance(value, list) else value
                    for key, value in data.items()})
         if not c.seeds or any(type(x) is not int or x < 0 for x in c.seeds):
@@ -109,7 +131,7 @@ class V2Config:
             or set(c.calibration_seeds) & set(c.seeds)):
             raise ValueError("Invalid skill marks, diagnostic window, or calibration seeds")
         if (type(c.slow_clean) is not int or not FAST_CLEAN < c.slow_clean <= 20
-                or type(c.progress_rewards) is not bool or type(c.anneal_lr) is not bool
+                or type(c.anneal_lr) is not bool
                 or (c.shaping_steps is not None and
                     (type(c.shaping_steps) is not int or c.shaping_steps < 1))
                 or not math.isfinite(c.lr) or not math.isfinite(c.shaping)):

@@ -7,6 +7,7 @@ import jax
 import jax.numpy as j
 
 from .observations import OBS_SIZE, encode
+from .v2_protocol import REWARD_MODES
 
 UP, DOWN, EAST, WEST, WAIT, INTERACT = range(6)
 PREPARE, TRANSFER, CLEAN, LOAD = range(4)
@@ -33,7 +34,7 @@ TRACE_FIELDS = (
     "first_move_a", "first_move_b", "first_arrival_a", "first_arrival_b",
     "first_side_a", "first_side_b", "pickup_side", "cleaning",
     "reroute_a", "reroute_b", "replaced_onion", "first_drop", "soup_ready", "scooped",
-    "onion_taken", "first_placed", "accepted", "plate_taken",
+    "onion_taken", "first_placed", "accepted", "plate_taken", "useful_plate",
 )
 
 SCRIPT_NAMES = (
@@ -88,7 +89,7 @@ class V2Kitchen:
     obs_size = OBS_SIZE
     # All are single-tick events, not state flags or cumulative counters.
     event_names = ("onion_taken", "started", "first_placed", "accepted", "loaded",
-                   "soup_ready", "plate_taken", "scooped")
+                   "soup_ready", "plate_taken", "useful_plate", "scooped")
     event_indices = tuple(TRACE_FIELDS.index(name) for name in event_names)
 
     def reset(self, board, key):
@@ -259,19 +260,22 @@ class V2Kitchen:
             key=j.where(loaded, next_key, s.key),
         )
         ns = jax.lax.cond(starts, lambda st: self._begin(st, ready), lambda st: st, ns)
-        # Depositing, withdrawing and re-depositing the same onion cannot
-        # collect another placement bonus. Pickup counts immediately, even
-        # when the other tray must be cleaned before B can carry the onion.
+        # MEAL processes B before C. In V2 only C can carry a plate and
+        # counters only accept onions, so usefulness reduces to a nonempty pot.
+        useful_plate = get_plate & (onions > 0)
         first_put = put & (s.first_drop < 0)
+        mode = board[5] if board.shape[0] >= 6 else REWARD_MODES["meal"]
+        bonus = 3.0 * loaded + 5.0 * scoop
+        bonus += j.where(mode == REWARD_MODES["meal"], 3.0 * useful_plate, 0.0)
+        # The earlier pilot credited only the first placement of each onion.
         progress = take.astype(j.float32) + starts + first_put + pickup + get_plate
-        enabled = board[5] if board.shape[0] >= 6 else True
-        bonus = 3.0 * loaded + 5.0 * scoop + enabled * progress
+        bonus += j.where(mode == REWARD_MODES["progress"], progress, 0.0)
         data = j.concatenate((
             j.array([starts, loaded, j.where(starts, 0, elapsed)], j.int32), ns.ready,
             ns.first_move, ns.first_arrival, ns.first_side,
             j.array([ns.pickup_side, ns.cleaning]), ns.reroute,
             j.array([ns.replaced_onion, ns.first_drop, (s.cooking == 1), scoop]),
-            j.array([take, first_put, pickup, get_plate], j.int32),
+            j.array([take, first_put, pickup, get_plate, useful_plate], j.int32),
         ))
         return ns, j.array([0, 0, serve], j.int32), bonus, data
 

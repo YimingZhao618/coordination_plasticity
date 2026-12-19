@@ -135,7 +135,8 @@ def advance(e, board, model, stream, start, stop, end, route, progress, label, l
                 details = (f" u{since+1}-{n} take={totals['onion_taken']} "
                            f"start={totals['started']} put={totals['first_placed']} "
                            f"recv={totals['accepted']} load={totals['loaded']} "
-                           f"plate={totals['plate_taken']} scoop={totals['scooped']} "
+                           f"plate={totals['plate_taken']} useful={totals['useful_plate']} "
+                           f"scoop={totals['scooped']} "
                            f"serve={totals['orders']} shape={scale:.3f} lr={lr_scale*c.lr:.2g}")
             progress.print(f"{label} {n}/{end}{details}")
             interval = {}

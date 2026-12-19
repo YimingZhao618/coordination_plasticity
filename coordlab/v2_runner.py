@@ -312,7 +312,7 @@ def pilot_stage(e, evaluator, model, stream, seed, regime, path, progress):
               f"target={data['orders_met_rate']:.1%} take={data['onion_taken']} "
               f"start={data['started']} put={data['first_placed']} recv={data['accepted']} "
               f"load={data['loaded']} ready={data['pots_ready']} "
-              f"plate={data['plate_taken']} scoop={data['pots_plated']}", flush=True)
+              f"plate={data['plate_taken']} useful={data['useful_plate']} scoop={data['pots_plated']}", flush=True)
         last = n
     return model, stream
 
@@ -429,16 +429,18 @@ def habit_records(e, evaluator, entry, seed, path, previous, target):
 
 
 def process_fields(data):
-    return {k: data[k] for k in (
+    fields = {k: data[k] for k in (
         "episodes", "any_soup_rate", "onion_taken", "start_rate", "started",
         "first_placed", "accepted", "loaded", "pots_ready", "plate_taken", "pots_plated",
         "mean_completed_steps", "mean_cleaning_steps", "conflicts", "conflict_fast_rate",
         "conflict_not_picked_up",
     )}
+    fields["useful_plate"] = data.get("useful_plate")  # absent from earlier pilot summaries
+    return fields
 
 
 def run(c, root, seeds, histories, swap_roles=False, *, pilot_only=False):
-    print("JAX", jax.__version__, jax.devices(), flush=True)
+    print("JAX", jax.__version__, jax.devices(), "reward_mode", c.reward_mode, flush=True)
     root.mkdir(parents=True, exist_ok=True)
     dump(root / "config.json", asdict(c))
     e = Engine(c, V2Kitchen())
