@@ -1,0 +1,26 @@
+{
+  "phase": "v2_orders_rnn_smoke",
+  "seeds": [
+    9001
+  ],
+  "history_updates": 2,
+  "marks": [
+    0,
+    1,
+    2
+  ],
+  "envs": 2,
+  "rollout": 16,
+  "episodes": 2,
+  "epochs": 1,
+  "minibatches": 2,
+  "hidden": 16,
+  "log_every": 1,
+  "pilot_marks": [
+    1
+  ],
+  "shaping_steps": 48,
+  "lr_warmup": 0.05,
+  "shared_policy": true,
+  "max_grad_norm": 0.25
+}

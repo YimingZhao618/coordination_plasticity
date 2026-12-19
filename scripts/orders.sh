@@ -21,9 +21,9 @@ run_orders() {
             ;;
         smoke)
             python -m coordlab.orders run --require-gpu --members 2 --task alpha \
-                --switch --config configs/orders_smoke.json "$@" || return $?
+                --switch --config configs/orders_rnn_smoke.json "$@" || return $?
             python -m coordlab.orders run --require-gpu --members 3 --task alpha \
-                --group L --switch --config configs/orders_smoke.json "$@" || return $?
+                --group L --switch --config configs/orders_rnn_smoke.json "$@" || return $?
             ;;
         run)
             python -m coordlab.orders run --require-gpu "$@"

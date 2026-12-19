@@ -41,16 +41,18 @@ class OrderState(NamedTuple):
 class OrderKitchen:
     delivery_reward = float(DELIVERY_REWARD)
 
-    def __init__(self, members, random_positions=True):
+    def __init__(self, members, random_positions=True, *, recurrent=False):
         if members not in (2, 3):
             raise ValueError("Expected two or three agents")
         self.num_agents = members
+        self.recurrent = recurrent
         layout = "test_time_simple" if members == 2 else Layout.from_string(
             THREE, possible_recipes=[[0, 0, 0], [1, 1, 1]])
         self.kernel = OvercookedV2(
             layout, max_steps=400, agent_view_size=2, random_agent_positions=random_positions,
             negative_rewards=True, sample_recipe_on_delivery=True, indicate_successful_delivery=True,
         )
+        self.obs_shape = self.kernel.obs_shape
         self.obs_size = int(np.prod(self.kernel.obs_shape)) if members == 2 else OBS_SIZE
         self.pot = (2, 4) if members == 2 else (4, 4)
         self.marker = (1, 3) if members == 2 else (2, 2)
@@ -68,9 +70,12 @@ class OrderKitchen:
         # and resampling all use the true recipe in step_agents.
         s = state.kitchen
         icon = j.where(board, sum(RECIPES) - s.recipe, s.recipe)
-        if self.num_agents == 2:
+        if self.num_agents == 2 or self.recurrent:
             views = self.kernel.get_obs(s.replace(recipe=icon))
-            return j.stack([views[a].reshape(-1) for a in self.kernel.agents]).astype(j.float32)
+            obs = j.stack([views[a] for a in self.kernel.agents])
+            if self.recurrent:
+                return obs.astype(j.uint8)
+            return obs.reshape(self.num_agents, -1).astype(j.float32)
         return self._three_obs(s, icon)
 
     @staticmethod
@@ -113,7 +118,8 @@ class OrderKitchen:
     def step(self, board, state, actions):
         s = state.kitchen
         nxt, rng = jax.random.split(state.key)
-        after, reward, shaped = self.kernel.step_agents(rng, s, j.array(MOVES)[actions])
+        native_actions = self.kernel.action_set[actions] if self.recurrent else j.array(MOVES)[actions]
+        after, reward, shaped = self.kernel.step_agents(rng, s, native_actions)
         time = state.time + 1
         after = after.replace(time=time, terminal=time >= self.kernel.max_steps)
         # Signed net deliveries are used only by the IPPO training reward.
@@ -133,4 +139,4 @@ class OrderKitchen:
             (old_pot & 2 != 0) & (new_pot == 0), s.agents.pos.y[0],
             s.grid[self.marker][1] != 0, taken,
         ], j.int32)
-        return OrderState(time, after, nxt), net, shaped.sum(), events
+        return OrderState(time, after, nxt), net, shaped if self.recurrent else shaped.sum(), events

@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -27,7 +28,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=("check", "plan", "run", "report"))
     p.add_argument("--members", required=True, type=int, choices=(2, 3))
-    p.add_argument("--config", default="configs/orders.json")
+    p.add_argument("--config", default="configs/orders_rnn.json")
+    p.add_argument("--policy", choices=("shared", "independent"), help="Recurrent self-play parameter sharing")
     p.add_argument("--seeds", nargs="+", type=int)
     p.add_argument("--out", default="results/orders")
     p.add_argument("--task", choices=("alpha", "beta", "both"), default="both")
@@ -36,9 +38,20 @@ def main():
     p.add_argument("--group", choices=("S", "M", "L", "R", "L_blocked"), default="S")
     p.add_argument("--require-gpu", action="store_true")
     a = p.parse_args()
-    c = V2Config.load(a.config)
+    raw = json.loads(Path(a.config).read_text(encoding="utf-8-sig"))
+    if raw.get("phase", "").startswith("v2_orders_rnn"):
+        from .order_recurrent import RecurrentConfig
+        c = RecurrentConfig.load(a.config)
+        if a.policy:
+            c = replace(c, shared_policy=a.policy == "shared")
+        if c.shaping_steps is None or c.envs % c.minibatches or not 0 <= c.lr_warmup < 1 or c.max_grad_norm <= 0:
+            p.error("Recurrent config requires shaping_steps, sequence minibatches, and a valid LR schedule")
+    else:
+        if a.policy:
+            p.error("--policy only applies to recurrent training")
+        c = V2Config.load(a.config)
     if not c.phase.startswith("v2_orders"):
-        p.error("Use configs/orders.json or configs/orders_smoke.json")
+        p.error("Use configs/orders_rnn.json or an orders experiment config")
     seeds = a.seeds or c.seeds
     if len(set(seeds)) != len(seeds) or set(seeds) - set(c.seeds):
         p.error("Select distinct seeds from the configuration")

@@ -15,20 +15,25 @@ from .storage import csv_file, dump, hashes, load, put, read_state, save_state
 from .v2_protocol import ROUTES
 
 
-def evaluate(env, c):
+def evaluate(env, c, recurrent_engine=None):
     @jax.jit
     def rollout(weights, board, rng):
         reset_key, policy_key = jax.random.split(rng)
         states = jax.vmap(env.reset, (None, 0))(board, jax.random.split(reset_key, c.episodes))
 
-        def tick(s, k):
+        def tick(carry, k):
+            s, hidden = carry
             obs = jax.vmap(env.obs, (None, 0))(board, s)
-            logits, _, _ = actors(weights, obs)
+            if recurrent_engine is None:
+                logits, _, _ = actors(weights, obs)
+            else:
+                hidden, logits, _ = recurrent_engine.infer(weights, hidden, obs, s.time == 0)
             actions = jax.random.categorical(k, logits)
             ns, _, _, events = jax.vmap(env.step, (None, 0, 0))(board, s, actions)
-            return ns, (events.astype(j.int8), actions.astype(j.int8))
+            return (ns, hidden), (events.astype(j.int8), actions.astype(j.int8))
 
-        _, (events, actions) = jax.lax.scan(tick, states, jax.random.split(policy_key, c.horizon))
+        hidden = j.zeros((c.episodes, env.num_agents, c.hidden)) if recurrent_engine else None
+        _, (events, actions) = jax.lax.scan(tick, (states, hidden), jax.random.split(policy_key, c.horizon))
         return events.swapaxes(0, 1), actions.swapaxes(0, 1)
     return rollout
 
@@ -78,7 +83,14 @@ def checkpoint_eval(evaluator, c, seed, name, n, path, weights):
 def stage(engine, evaluator, initial, seed, task, path, progress, route, rng):
     c = engine.c
     n_agents = engine.n_agents
-    mask = j.array(ROUTES[route][:n_agents])
+    recurrent = hasattr(engine, 'n_policies')
+    member_mask = ROUTES[route][:n_agents]
+    if recurrent and engine.shared:
+        if not all(member_mask):
+            raise ValueError('Shared-policy updates require joint training')
+        mask = j.ones(1, bool)
+    else:
+        mask = j.array(member_mask)
     history = path.name.startswith("stage_")
     marks = c.pilot_points() if history else c.marks if route != "frozen" else (0,)
     board = task == "beta"
@@ -102,10 +114,14 @@ def stage(engine, evaluator, initial, seed, task, path, progress, route, rng):
                 model, stream = jax.tree.unflatten(structure, read_state(ck, leaves))
                 progress.skipped += n - last
             else:
-                model, stream = advance(
-                    engine, board, model, stream, last, n, marks[-1], route, progress,
-                    f"order{n_agents} seed{seed} {path.parent.name}/{path.name} {task}",
-                    path / "log", update_mask=mask)
+                label = f"order{n_agents} seed{seed} {path.parent.name}/{path.name} {task}"
+                if recurrent:
+                    from .order_recurrent import advance_recurrent
+                    model, stream = advance_recurrent(engine, board, model, stream, last, n,
+                                                       marks[-1], progress, label, path / 'log', mask)
+                else:
+                    model, stream = advance(engine, board, model, stream, last, n, marks[-1],
+                                            route, progress, label, path / 'log', update_mask=mask)
                 save_state(ck, jax.tree.leaves((model, stream)))
         rows.append(checkpoint_eval(evaluator, c, seed, task, n, point, model.weights))
         csv_file(path / "curve.csv", rows)
@@ -117,9 +133,38 @@ def stage(engine, evaluator, initial, seed, task, path, progress, route, rng):
     return model
 
 
+def recurrent_history_stage(engine, board, model, rng, path, progress, label):
+    from .order_recurrent import advance_recurrent
+
+    incoming = hashes(model)
+    stream = engine.start(board, rng)
+    ck = path / "state.msgpack"
+    leaves, tree = jax.tree.flatten((model, stream))
+    if ck.exists():
+        if load(path / "boundary.json")["incoming"] != incoming:
+            raise RuntimeError(f"Incompatible history checkpoint {path}")
+        progress.skipped += engine.c.history_updates
+        return jax.tree.unflatten(tree, read_state(ck, leaves))[0]
+    mask = j.ones(engine.n_policies, bool)
+    model, stream = advance_recurrent(engine, board, model, stream, 0,
+                                       engine.c.history_updates, engine.c.history_updates,
+                                       progress, label, path / "log", mask)
+    dump(path / "boundary.json", dict(incoming=incoming, outgoing=hashes(model)))
+    save_state(ck, jax.tree.leaves((model, stream)))
+    return model
+
+
 def train(c, members, root, jobs, total):
-    engine = Engine(c, OrderKitchen(members))
-    evaluator = evaluate(engine.env, c)
+    recurrent = hasattr(c, 'shared_policy')
+    if recurrent:
+        from .order_recurrent import RecurrentEngine
+        engine = RecurrentEngine(c, OrderKitchen(members, recurrent=True), shared=c.shared_policy)
+        branch_engine = RecurrentEngine(c, engine.env, shared=False) if engine.shared and any(
+            job['routes'] for job in jobs) else engine
+    else:
+        engine = branch_engine = Engine(c, OrderKitchen(members))
+    evaluator = evaluate(engine.env, c, engine if recurrent else None)
+    branch_evaluator = evaluate(engine.env, c, branch_engine) if branch_engine is not engine else evaluator
     progress = Progress(total, c)
     print("Devices", jax.devices(), "members", members, flush=True)
     dump(root / "config.json", dict(members=members, config=asdict(c)))
@@ -127,7 +172,11 @@ def train(c, members, root, jobs, total):
         from .full_runner import fresh_stage
         from .history_kitchen import HistoryKitchen
         from .history_layouts import history_layouts
-        historical = Engine(c, HistoryKitchen(c.horizon))
+        if recurrent:
+            from .order_history import RecurrentHistory
+            historical = RecurrentEngine(c, RecurrentHistory(c.horizon), shared=c.shared_policy)
+        else:
+            historical = Engine(c, HistoryKitchen(c.horizon))
         layouts = history_layouts()
     for job in jobs:
         seed = job["seed"]
@@ -142,9 +191,14 @@ def train(c, members, root, jobs, total):
             model = engine.initialize(key(seed, 0))
             for i, name in enumerate(job["maps"], 20-len(job["maps"])):
                 board = historical.env.board(layouts[name])
-                model = fresh_stage(historical, board, model, key(seed, 65, i),
-                                    base / "history" / f"H{i:02}_{name}", progress,
-                                    f"seed{seed} H{i:02} {name}")
+                path = base / 'history' / f'H{i:02}_{name}'
+                label = f'seed{seed} H{i:02} {name}'
+                if recurrent:
+                    model = recurrent_history_stage(historical, board, model, key(seed, 65, i),
+                                                    path, progress, label)
+                else:
+                    model = fresh_stage(historical, board, model, key(seed, 65, i),
+                                        path, progress, label)
             for i, task in enumerate(job["sequence"], 21-len(job["sequence"])):
                 path = base / f"stage_{i:02}_{task}"
                 model = stage(engine, evaluator, model, seed, task, path, progress, "ABC"[:members],
@@ -153,11 +207,11 @@ def train(c, members, root, jobs, total):
             checkpoint_eval(evaluator, c, seed, job["target"], 0,
                             base / "flip", model.weights)
             if job["routes"]:
-                entry = engine.enter(model)
+                entry = branch_engine.enter(model)
                 for route in job["routes"]:
-                    adapted = stage(engine, evaluator, entry, seed, job["target"], base / route,
+                    adapted = stage(branch_engine, branch_evaluator, entry, seed, job["target"], base / route,
                                     progress, route, key(seed, 73))
-                    checkpoint_eval(evaluator, c, seed, task, 0 if route == "frozen" else c.marks[-1],
+                    checkpoint_eval(branch_evaluator, c, seed, task, 0 if route == "frozen" else c.marks[-1],
                                     base / route / "revisit", adapted.weights)
             dump(base / ("switch_complete.json" if job["routes"] else "pilot_complete.json"), job)
     progress.print("finished orders")
