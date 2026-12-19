@@ -84,7 +84,7 @@ def hashes(learner):
 
     results = []
     tree = jax.tree.leaves(jax.device_get(learner))
-    for i in range(3):
+    for i in range(tree[0].shape[0]):
         h = hashlib.sha256()
         for a in tree:
             h.update(np.asarray(a[i]).tobytes())

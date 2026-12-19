@@ -1,4 +1,4 @@
-"""Independent PPO. The leading dimension indexes three distinct learners."""
+"""Independent PPO. The leading dimension indexes independent learners."""
 
 from typing import NamedTuple
 
@@ -60,7 +60,7 @@ def mask_for(route):
 
 def select_members(mask, new, old):
     return jax.tree.map(
-        lambda n, o: j.where(mask.reshape((3,) + (1,) * (n.ndim - 1)), n, o), new, old
+        lambda n, o: j.where(mask.reshape((mask.shape[0],) + (1,) * (n.ndim - 1)), n, o), new, old
     )
 
 
@@ -72,6 +72,7 @@ class Engine:
     def __init__(self, c, environment=None):
         self.c = c
         self.env = Kitchen(c.horizon) if environment is None else environment
+        self.n_agents = getattr(self.env, "num_agents", 3)
         self.use_original_policies = environment is not None
         self.delivery_reward = getattr(self.env, 'delivery_reward', 20.0)
         self.obs_size = getattr(self.env, "obs_size", 5 * 7 * 31)
@@ -96,7 +97,7 @@ class Engine:
                 "critic": init_mlp(v, d, self.c.hidden, 1, 1.0),
             }
 
-        w = jax.vmap(build)(jax.random.split(key, 3))
+        w = jax.vmap(build)(jax.random.split(key, self.n_agents))
         return Learner(w, jax.vmap(self.tx.init)(w))
 
     def enter(self, learner):
@@ -107,7 +108,7 @@ class Engine:
     def _start(self, board, key):
         key, sub = jax.random.split(key)
         states = self.reset_batch(board, jax.random.split(sub, self.c.envs))
-        return Stream(key, states, j.zeros((self.c.envs, 3), j.int32))
+        return Stream(key, states, j.zeros((self.c.envs, self.n_agents), j.int32))
 
     def _act(self, w, board, s, counts, key, mask, script_mode=None, donor=None):
         x = self.view(board, s)
@@ -138,7 +139,7 @@ class Engine:
             ns, ds, _, ev = self.move(board, s, a)
             return (ns, counts + ds), (a, ds, ev, ent, h.sum(0))
 
-        init = (s0, j.zeros((c.episodes, 3), j.int32))
+        init = (s0, j.zeros((c.episodes, self.n_agents), j.int32))
         _, (a, ds, events, entropy, activation) = jax.lax.scan(
             tick, init, jax.random.split(k2, c.horizon)
         )
