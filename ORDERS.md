@@ -110,6 +110,87 @@ bash scripts/orders.sh plan --members 3 --task alpha --group L --switch --seeds 
 
 双人分支为冻结、A、B、AB。三人增加 ABC，AB 时 C 使用原队冻结策略。分支都从同一份历史权重开始，默认重置优化器，训练前后逐人核对冻结参数。单图历史支持 short、repeat、blocked、alternating。三人可用原有 S/M/L/R/L_blocked 分组进入 H20，分别串接 0/4/19/19/19 张历史厨房。循环版将三人历史图和订单图统一为原生 5×5×39 局部观察及六动作次序，地图及职责随任务改变。研究同图规则切换时，应从已在订单甲图上练习过的终点开始。原项目的双台交接、储物柜、D/K 报表继续用于原实验。
 
+### 单练后重组
+
+从同一历史起点的 A 单练分支取出更新后的 A，从 B 单练分支取出更新后的 B，C 使用历史终点的原策略。将三者组合，在新规则及原规则下分别进行冻结评测。沿用原来的 500 局评测及随机数，不增加训练交互预算。实验可以检查各自成功适应的成员重新组合后能否直接完成任务。
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python -m coordlab.recombine \
+    --root results/orders/v2_orders_rnn_eb0827b32835/team3_c7eb201ad523 \
+    --seeds 0 1 2 --task both --require-gpu
+```
+
+在 `meal` 环境里运行，根目录取实际训练日志中的 Output 路径。只处理 A 和 B 均已完成的分支，未完成的会显示 Pending。可增加 `--audit-only` 只检查参数和优化器存档。结果位于各组的 `recombined_AB/` 下，`sources.json` 保存来源哈希及每名成员的逐参数比较，两个任务各有一份 `summary.json` 和轨迹文件，根目录另生成重组结果 CSV。这个入口独立于训练程序，因此已有检查点仍能按原指纹续训。
+
+若两人分别适应成功，重组后在新规则上失败而在原规则上恢复，结果与双方分别反转了原有约定的解释一致。还要结合动作轨迹检查实际的信息表达和理解方式，再用不同历史之间的对照考察这种不兼容是否随训练经历发生变化。
+
+### AB 共同学习过程中的交叉评测
+
+读取 AB 合练分支每个已保存的检查点，固定 C 为历史终点策略，并在新任务中使用同一批评测随机数测试三个组合。分别使用当前 A 与旧 B、旧 A 与当前 B、当前 A 与当前 B。这里的当前成员策略均来自同一次 AB 合练及同一个检查点。
+
+```bash
+env -u LD_LIBRARY_PATH CUDA_VISIBLE_DEVICES=1 XLA_PYTHON_CLIENT_PREALLOCATE=false \
+python -m coordlab.joint_compatibility \
+    --root results/orders/v2_orders_rnn_eb0827b32835/team3_c7eb201ad523 \
+    --seeds 0 1 2 --task both --require-gpu
+```
+
+默认评测配置中的所有已保存检查点。可添加 `--marks 32 48 76` 仅检查指定阶段。每个组合的原始结果保存在组内 `joint_compatibility/uXXXXX/`，汇总 CSV 的 `first_gap` 与 `net_gap` 分别等于两个单方组合中较低的首单正确率、净回报减去当前 AB 组合的对应成绩。只有两条单方组合都进步且共同组合表现更弱时，才有依据讨论更新之间的不兼容。还需观察差距是否持续、是否随训练历史扩大，并逐类核对订单正确率。整个评测利用既存存档，不更新任何模型。
+
+### 完成短历史实验及后续历史对照
+
+在服务器同步新增评测代码后，可以在另一个 tmux 窗口设置以下命令。它等待短历史的六个 `switch_complete.json`，然后在 GPU 1 上完成单练重组、AB 合练逐检查点交叉评测，以及历史汇总。等待期间每分钟检查一次状态，原训练若中断，需要先恢复原任务。
+
+```bash
+cd ~/coordination_plasticity
+conda activate meal
+ROOT=results/orders/v2_orders_rnn_eb0827b32835/team3_c7eb201ad523
+GPU=1 WAIT_FOR_SWITCH=1 bash scripts/orders_diagnostics.sh "$ROOT" short 0 1 2
+```
+
+短历史结束后，先用一个种子检查长历史。下面的三条历史定义已经在原训练程序中实现，保持同一地图、相同适应预算和最终任务，仍运行冻结、A、B、AB、ABC。每条训练命令结束后调用同一诊断脚本。正式增加其他种子前先检查各历史终点是否学会原规则，并比较切换初始成绩。
+
+```bash
+GPU=1 bash scripts/orders.sh run --members 3 --task both --switch --history repeat --seeds 0
+GPU=1 bash scripts/orders_diagnostics.sh "$ROOT" repeat 0
+
+GPU=1 bash scripts/orders.sh run --members 3 --task both --switch --history blocked --seeds 0
+GPU=1 bash scripts/orders_diagnostics.sh "$ROOT" blocked 0
+
+GPU=1 bash scripts/orders.sh run --members 3 --task both --switch --history alternating --seeds 0
+GPU=1 bash scripts/orders_diagnostics.sh "$ROOT" alternating 0
+```
+
+`history_diagnostics_*.csv` 保存已完成历史的每条分支 AUC、终点，以及逐检查点两条交叉组合都优于共同组合时的差距。`history_paired_differences_*.csv` 只比较相同种子、相同目标规则的短历史与重复训练、交替训练与集中训练。正的单练减合练 AUC 差表示共同适应较慢。历史间的差值为比较组减参考组。诊断未完成时相应字段留空。文件名包含种子、方向和历史组，避免子集汇总覆盖全量汇总。
+
+### 四种订单的扩展验证
+
+保持原三人地图、两种烹饪食材、辅助物品、动作空间、观察维度 (5, 5, 39)、IPPO 网络和奖励规则都相同。原本只有两种纯食材订单，现在增加两种混合食材订单，分别需要三个食材 0、两个 0 一个 1、一个 0 两个 1、三个 1。订单在成功交付后随机刷新。A 可以在四个可见位置放置辅助物品以表达四种订单，实际神经网络自行学习表达和理解方式。
+
+| 变化条件 | 图标 0 对应真实订单 | 图标 1 | 图标 2 | 图标 3 |
+| --- | --- | --- | --- | --- |
+| 甲（原规则） | 0 | 1 | 2 | 3 |
+| 乙（cycle，循环置换） | 1 | 2 | 3 | 0 |
+| 乙（partial，两个订单交换） | 3 | 1 | 2 | 0 |
+
+本地规则动作验收对每种变化均检查了 36 个单订单情形。两种条件下，A 单方或 B 单方改变均能正确完成四种订单。固定制作一道菜只对一种订单有效。循环置换中双重补偿会再次失败；部分交换中保留了两种对应关系未变化的订单。因此增加订单数量可以检查现象的适用范围，但置换本身仍可能导致双重补偿，不能据此证明这是所有持续 MARL 任务中的普遍现象。
+
+新代码使用独立输出目录 `results/four_recipes`，与既有二订单运行互不影响。已完成本地 CPU 小预算的五分支和交叉评测测试。正式训练前先验证四种订单是否都能学会，按订单统计首单正确率。
+
+```bash
+cd ~/coordination_plasticity
+conda activate meal
+export CUDA_VISIBLE_DEVICES=1
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+export PYTHONUNBUFFERED=1
+unset LD_LIBRARY_PATH
+python -m coordlab.recipe_trials check --change cycle --require-gpu
+python -m coordlab.recipe_trials check --change partial --require-gpu
+python -m coordlab.recipe_trials run --change cycle --task both --seeds 0 1 2 --require-gpu
+```
+
+两种任务都能稳定学会后再增加 `--switch`，从已有甲乙存档启动五分支。随后用 `diagnose` 读取这些存档执行单练重组和 AB 逐检查点交叉评测。进行 `partial` 实验时把 `--change cycle` 换成 `--change partial`。可使用 `--history repeat/blocked/alternating` 进行同地图历史对照。
+
 ## 与原文的对应
 
 [作者代码](https://github.com/overcookedv2/experiments)提供环境和双人地图。[论文图 5、表 2](https://arxiv.org/pdf/2503.17821#page=8)研究陌生配对。[附录表 8、9](https://arxiv.org/pdf/2503.17821#page=30)给出了 3,000 万步训练、1,500 万步辅助奖励和初始学习率 0.00025 等参考设置。现在按作者的共享 CNN+GRU Self-Play 结构和参数进行验证。PPO 循环复用本项目的日志、存档和适应分支。JAX 随机种子及独立于 W&B 的检查点和评测实现可能造成复现差异。序列回放使用与采样一致的动作前 GRU 重置信号。图标反转、三人分工和持续学习分支为本项目扩展。
