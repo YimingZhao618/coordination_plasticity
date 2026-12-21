@@ -32,9 +32,32 @@ bash scripts/orders.sh run --members 3 --task both --seeds 0 1 2
 ~~~
 
 - 默认配置 `configs/orders_rnn.json`，256 个环境、每次 256 步、457 次更新，四轮 PPO 更新、64 个序列 minibatch。
+- 正式适应阶段默认在 160 个更新位置评测，每点 500 局。历史阶段使用原有评测频率。旧 16 点运行的复现或续训须显式指定 `--config configs/orders_rnn_16.json`。
 - `check` 逐一验证两个地图的脚本可行性。`smoke` 使用两次更新的 `configs/orders_rnn_smoke.json`，运行双人冻结分支和三人 19 张历史图加 H20 的全部冻结分支。
 - 同一命令可从已保存评测点恢复，包含 GRU 隐状态、环境、随机数、权重和 Adam 状态。不同配置和代码指纹会创建不同结果目录。
 - 旧 MLP 配置仍可用 `--config configs/orders.json` 选择。新版默认共享策略，增加 `--policy independent` 可让每名成员使用独立网络，便于后续做参数共享对照。
+
+### 已完成的短历史组和重复组怎样补评
+
+以下命令从项目根目录执行。先把原历史阶段复制到按新配置生成的独立结果目录，再从同一个切换起点重跑适应分支。每个方向用各自的订单规则作为 `--task`。下例为 seed 0 的甲→乙，乙→甲使用 `beta`。
+
+```bash
+OLD=results/orders/v2_orders_rnn_eb0827b32835/team3_c7eb201ad523
+for h in short repeat; do
+  python -m coordlab.prepare_dense --root "$OLD" --history "$h" --task alpha --seeds 0 || break
+  GPU=0 bash scripts/orders.sh run --members 3 --history "$h" --switch --task alpha --seeds 0 || break
+done
+```
+
+训练日志的 `Output` 给出新结果目录。当前版本为 `results/orders/v2_orders_rnn_e936ce3fafd6/team3_c7eb201ad523`。交叉评测和重组命令也要传这个新目录；已有 16 点实验的诊断仍传旧目录。两侧密集分支完成后运行
+
+```bash
+NEW=results/orders/v2_orders_rnn_e936ce3fafd6/team3_c7eb201ad523
+python -m coordlab.history_comparison --root "$NEW" --history short repeat --task both --seeds 0
+```
+
+`history_diagnostics_*.csv` 逐分支给出全网格实测 AUC、同一条曲线上原 16 个点的 AUC 及两者的差。首单正确率 AUC 取值 0～1。配对表的 `D_mean_auc_pp` 和 `D_mean_auc_original16_pp` 使用百分点。对同一条新轨迹抽取 16 点，可以估计采样密度对这个种子结果的影响。重新训练可能产生轨迹差异，比较密度时使用同一次运行的两种积分。
+
 
 ### 与原版 IPPO 的对齐
 
@@ -116,7 +139,7 @@ bash scripts/orders.sh plan --members 3 --task alpha --group L --switch --seeds 
 
 ```bash
 CUDA_VISIBLE_DEVICES=1 python -m coordlab.recombine \
-    --root results/orders/v2_orders_rnn_eb0827b32835/team3_c7eb201ad523 \
+    --root results/orders/v2_orders_rnn_e936ce3fafd6/team3_c7eb201ad523 \
     --seeds 0 1 2 --task both --require-gpu
 ```
 
@@ -131,7 +154,7 @@ CUDA_VISIBLE_DEVICES=1 python -m coordlab.recombine \
 ```bash
 env -u LD_LIBRARY_PATH CUDA_VISIBLE_DEVICES=1 XLA_PYTHON_CLIENT_PREALLOCATE=false \
 python -m coordlab.joint_compatibility \
-    --root results/orders/v2_orders_rnn_eb0827b32835/team3_c7eb201ad523 \
+    --root results/orders/v2_orders_rnn_e936ce3fafd6/team3_c7eb201ad523 \
     --seeds 0 1 2 --task both --require-gpu
 ```
 
@@ -144,7 +167,7 @@ python -m coordlab.joint_compatibility \
 ```bash
 cd ~/coordination_plasticity
 conda activate meal
-ROOT=results/orders/v2_orders_rnn_eb0827b32835/team3_c7eb201ad523
+ROOT=results/orders/v2_orders_rnn_e936ce3fafd6/team3_c7eb201ad523
 GPU=1 WAIT_FOR_SWITCH=1 bash scripts/orders_diagnostics.sh "$ROOT" short 0 1 2
 ```
 

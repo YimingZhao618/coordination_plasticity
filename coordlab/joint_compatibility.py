@@ -9,7 +9,7 @@ from .order_kitchen import OrderKitchen
 from .order_recurrent import RecurrentConfig, RecurrentEngine
 from .order_runner import checkpoint_eval, evaluate
 from .recombine import combine_weights, member_audit, restore
-from .storage import csv_file, dump, hashes, load
+from .storage import csv_file, dump, hashes, load, put
 
 
 def main():
@@ -83,7 +83,19 @@ def main():
                 dump(manifest, evidence)
                 metrics = {}
                 for name, weights in teams.items():
-                    result = checkpoint_eval(evaluator, c, seed, task, mark, dest / name, weights)
+                    if name == "current_AB" and len(c.marks) == 160:
+                        # Same joint checkpoint, evaluation key, environment and policy.
+                        # Keep the diagnostic episode file for paired trajectory analyses.
+                        point = joint / f"u{mark:05}"
+                        result = load(point / "summary.json")
+                        if (result["seed"], result["task"], result["update"], result["episodes"]) != (
+                                seed, task, mark, c.episodes):
+                            raise ValueError(f"Joint evaluation mismatch in {point}")
+                        if not (dest / name / "episodes.npz").is_file():
+                            put(dest / name / "episodes.npz", (point / "episodes.npz").read_bytes())
+                        dump(dest / name / "summary.json", result)
+                    else:
+                        result = checkpoint_eval(evaluator, c, seed, task, mark, dest / name, weights)
                     metrics[name] = result
                     rows.append(dict(history=base.name, source_update=mark, combination=name, **result))
                 a, b, ab = (metrics[name] for name in teams)

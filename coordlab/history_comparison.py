@@ -7,6 +7,8 @@ from pathlib import Path
 from .storage import csv_file, load
 from .v2_protocol import HISTORIES
 
+ORIGINAL_MARKS = (0, 8, 16, 32, 48, 76, 114, 152, 190, 228, 267, 305, 343, 381, 419, 457)
+
 
 def mean_auc(marks, values):
     return sum((b-a)*(x+y)/2 for a, b, x, y in
@@ -26,6 +28,11 @@ def summarize(base, marks, seed, history, task):
             values = [float(row[field]) for row in rows]
             result[f"{route}_{field}_auc"] = mean_auc(marks, values)
             result[f"{route}_{field}_final"] = values[-1]
+            if marks[-1] == ORIGINAL_MARKS[-1] and set(ORIGINAL_MARKS) <= set(marks):
+                measured = dict(zip(marks, values))
+                coarse = mean_auc(ORIGINAL_MARKS, [measured[n] for n in ORIGINAL_MARKS])
+                result[f"{route}_{field}_auc_original16"] = coarse
+                result[f"{route}_{field}_auc_full_minus_original16"] = result[f"{route}_{field}_auc"] - coarse
     for route in ("A", "B"):
         for field in ("first_correct", "return_unshaped"):
             result[f"{route}_minus_AB_{field}_auc"] = (
@@ -58,7 +65,7 @@ def summarize(base, marks, seed, history, task):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
-    parser.add_argument("--history", nargs="+", choices=tuple(HISTORIES), default=list(HISTORIES))
+    parser.add_argument("--history", nargs="+", choices=(*HISTORIES, "H20_L", "H20_M", "H20_R", "H20_L_blocked"), default=list(HISTORIES))
     parser.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2])
     parser.add_argument("--task", choices=("alpha", "beta", "both"), default="both")
     args = parser.parse_args()
@@ -81,7 +88,8 @@ def main():
     pairs = []
     for seed in args.seeds:
         for task in tasks:
-            for first, second in (("short", "repeat"), ("alternating", "blocked")):
+            for first, second in (("short", "repeat"), ("alternating", "blocked"),
+                                  ("short", "H20_L"), ("repeat", "H20_L")):
                 old, new = indexed.get((seed, first, task)), indexed.get((seed, second, task))
                 if old is None or new is None:
                     continue
@@ -91,6 +99,16 @@ def main():
                         continue
                     a, b = old[name], new[name]
                     row[f"delta_{name}"] = b-a if a is not None and b is not None else None
+                # delta is comparison minus reference. D uses the opposite
+                # sign for losses and is reported in percentage points.
+                for grid in ("auc", "auc_original16"):
+                    score = f"first_correct_{grid}"
+                    if f"delta_AB_{score}" in row:
+                        for member in ("A", "B"):
+                            row[f"D_{member}_{grid}_pp"] = 100 * (
+                                row[f"delta_{member}_{score}"] - row[f"delta_AB_{score}"])
+                        row[f"D_mean_{grid}_pp"] = (
+                            row[f"D_A_{grid}_pp"] + row[f"D_B_{grid}_pp"]) / 2
                 pairs.append(row)
     label = f"s{'-'.join(map(str, args.seeds))}_{args.task}_{'-'.join(args.history)}"
     csv_file(args.root / f"history_diagnostics_{label}.csv", rows)
