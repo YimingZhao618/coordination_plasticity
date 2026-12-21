@@ -34,9 +34,9 @@ run_diagnostics() {
         fi
         sleep 60
     done
-    python -m coordlab.recombine --root "$root" --history "$history" \
+    python -m coordlab.safe_eval recombine --root "$root" --history "$history" \
         --seeds "${seeds[@]}" --task both --require-gpu
-    python -m coordlab.joint_compatibility --root "$root" --history "$history" \
+    python -m coordlab.safe_eval joint_compatibility --root "$root" --history "$history" \
         --seeds "${seeds[@]}" --task both --require-gpu
     python -m coordlab.history_comparison --root "$root" --seeds "${seeds[@]}" --task both
 }

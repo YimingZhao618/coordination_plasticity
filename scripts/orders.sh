@@ -20,13 +20,13 @@ run_orders() {
             done
             ;;
         smoke)
-            python -m coordlab.orders run --require-gpu --members 2 --task alpha \
+            python -m coordlab.safe_eval orders run --require-gpu --members 2 --task alpha \
                 --switch --config configs/orders_rnn_smoke.json "$@" || return $?
-            python -m coordlab.orders run --require-gpu --members 3 --task alpha \
+            python -m coordlab.safe_eval orders run --require-gpu --members 3 --task alpha \
                 --group L --switch --config configs/orders_rnn_smoke.json "$@" || return $?
             ;;
         run)
-            python -m coordlab.orders run --require-gpu "$@"
+            python -m coordlab.safe_eval orders run --require-gpu "$@"
             ;;
         plan|report)
             python -m coordlab.orders "$mode" "$@"
