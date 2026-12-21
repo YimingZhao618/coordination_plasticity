@@ -38,7 +38,12 @@ run_diagnostics() {
         --seeds "${seeds[@]}" --task both --require-gpu
     python -m coordlab.safe_eval joint_compatibility --root "$root" --history "$history" \
         --seeds "${seeds[@]}" --task both --require-gpu
-    python -m coordlab.history_comparison --root "$root" --seeds "${seeds[@]}" --task both
+    local history_args=()
+    if [[ "$history" == H20_* ]]; then
+        history_args=(--history short repeat "$history")
+    fi
+    python -m coordlab.history_comparison --root "$root" --seeds "${seeds[@]}" --task both \
+        --behavior "${history_args[@]}"
 }
 
 run_diagnostics 2>&1 | tee "$log"

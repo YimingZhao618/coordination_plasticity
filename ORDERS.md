@@ -39,6 +39,19 @@ bash scripts/orders.sh run --members 3 --task both --seeds 0 1 2
 
 ### 已完成的短历史组和重复组怎样补评
 
+已有逐局记录可在 CPU 上直接汇总。以下命令按各自的结果目录读取已完成的五分支，适用于原 16 点和新 160 点记录。
+
+```bash
+python -m coordlab.history_comparison --root results/orders/v2_orders_rnn_eb0827b32835/team3_c7eb201ad523 --history short repeat --seeds 0 --behavior
+python -m coordlab.history_comparison --root results/orders/v2_orders_rnn_e936ce3fafd6/team3_c7eb201ad523 --history H20_L --seeds 0 --behavior
+```
+
+`history_behavior_*.csv` 每行对应一个分支的一个检查点。固定开局比例 `fixed_opening` 以有送餐的局为分母，配合 `no_delivery_count` 查看。首次送错后第二次就送对的比例 `correction_rate` 包含首错后未再送餐的局。后续正确率 `later_accuracy` 只计每局首次送对以后的送餐。比例取 0～1，分母为零时留空。
+
+`history_diagnostics_*.csv` 包含首单正确率、全程送餐正确率、净回报和正确送汤数的 AUC。全程正确率按每个评测点送对份数除以所有送餐份数计算。整批未送餐时跳过该内部点，起点或终点缺失则相应 AUC 留空。跨目录比较时对齐种子、切换方向和分支，统一使用 `*_auc_original16`。同一条曲线的 `*_auc` 使用全部实测点。
+
+### 怎样从旧历史终点重新采集更密的适应曲线
+
 以下命令从项目根目录执行。先把原历史阶段复制到按新配置生成的独立结果目录，再从同一个切换起点重跑适应分支。每个方向用各自的订单规则作为 `--task`。下例为 seed 0 的甲→乙，乙→甲使用 `beta`。
 
 ```bash
@@ -132,6 +145,20 @@ bash scripts/orders.sh plan --members 3 --task alpha --group L --switch --seeds 
 ~~~
 
 双人分支为冻结、A、B、AB。三人增加 ABC，AB 时 C 使用原队冻结策略。分支都从同一份历史权重开始，默认重置优化器，训练前后逐人核对冻结参数。单图历史支持 short、repeat、blocked、alternating。三人可用原有 S/M/L/R/L_blocked 分组进入 H20，分别串接 0/4/19/19/19 张历史厨房。循环版将三人历史图和订单图统一为原生 5×5×39 局部观察及六动作次序，地图及职责随任务改变。研究同图规则切换时，应从已在订单甲图上练习过的终点开始。原项目的双台交接、储物柜、D/K 报表继续用于原实验。
+
+### 从 H19 存档开始训练第20张厨房
+
+`--source` 指向原 L 组日志中 `Output` 给出的 `team3_...` 目录。等所选种子和方向的 H19 保存完毕，就可以运行 `check` 校验。它只读取存档。`plan` 会显示要复用的历史步数和本次新训练步数。
+
+```bash
+SOURCE=results/orders/v2_orders_rnn_e936ce3fafd6/team3_c7eb201ad523
+JAX_PLATFORMS=cpu python -m coordlab.h19_transfer check --source "$SOURCE" --seeds 0 --task alpha
+GPU=3 bash scripts/orders.sh transfer plan --source "$SOURCE" --seeds 0 --task alpha --switch
+```
+
+把 `plan` 换成 `run` 并加上 `--require-gpu` 即可训练第20张厨房的原规则、切换规则后跑五个分支。省略 `--switch` 时只训练第20张厨房的原规则，并做一次冻结切换测评。换新厨房时用 `--kitchen 模块名:类名`，默认使用现有双订单三人厨房。新类可沿用 `OrderKitchen` 的接口，保持三人、两种订单、甲乙规则及原有观察通道和六个动作的含义。
+
+入口沿用来源实验的配置，继承 H19 的网络和 Adam 状态。新厨房重新初始化环境和逐成员 GRU 隐状态，H20 结束后沿用原五分支的初始化规则。结果写入 `results/h19_transfer`，每个种子和方向的 `history_source.json` 会记录所用历史存档。用相同参数再次运行可从新 H20 的已有检查点继续。查询结果时把 `run` 换成 `report`。
 
 ### 单练后重组
 

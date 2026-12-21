@@ -13,7 +13,7 @@ import sys
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("module", choices=("orders", "recombine", "joint_compatibility"))
+    parser.add_argument("module", choices=("orders", "recombine", "joint_compatibility", "h19_transfer"))
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
 
