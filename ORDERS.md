@@ -146,6 +146,52 @@ bash scripts/orders.sh plan --members 3 --task alpha --group L --switch --seeds 
 
 双人分支为冻结、A、B、AB。三人增加 ABC，AB 时 C 使用原队冻结策略。分支都从同一份历史权重开始，默认重置优化器，训练前后逐人核对冻结参数。单图历史支持 short、repeat、blocked、alternating。三人可用原有 S/M/L/R/L_blocked 分组进入 H20，分别串接 0/4/19/19/19 张历史厨房。循环版将三人历史图和订单图统一为原生 5×5×39 局部观察及六动作次序，地图及职责随任务改变。研究同图规则切换时，应从已在订单甲图上练习过的终点开始。原项目的双台交接、储物柜、D/K 报表继续用于原实验。
 
+### 老师提出的两项补充实验
+
+从项目根目录使用 meal 环境。脚本沿用原来的 GPU 选择习惯，运行前自行指定空闲卡。下面的 `--task alpha` 指旧规则为甲，适应目标为乙。换成 `beta` 则方向相反。两项实验只读取原存档，默认写入 `results/adaptation/seed0/`。重复同一条指令会复用已保存的检查点。不要并行写入同一输出目录。
+
+~~~bash
+SR=results/orders/v2_orders_rnn_eb0827b32835/team3_c7eb201ad523
+L=results/orders/v2_orders_rnn_e936ce3fafd6/team3_c7eb201ad523
+~~~
+
+#### 第二项 · 单练困难来自学习者还是冻结搭档？
+
+每个字母分别代表一位成员的训练历史。S 为短历史，R 为同任务重复训练，L 为先经历 19 张不同厨房再学订单厨房。配对名首字母指 A，第二个指 B。默认在同一轮对照中固定短历史 C，另测完整原队作为参照。加 `--c-from other` 可改用 R 或 L 的 C，单独输出。两轮只比较各自内部的差异。
+
+**先评测，暂不更新任何人。** 下面两条命令相互独立。第二条须等 L 组对应方向的 H20 旧规则训练结束，不用等新规则五分支全部完成。
+
+~~~bash
+bash scripts/orders.sh adapt cross --root "$SR" --history repeat --task alpha --seed 0 --require-gpu
+bash scripts/orders.sh adapt cross --root "$L" --short-root "$SR" --history H20_L --task alpha --seed 0 --require-gpu
+~~~
+
+先看对应的 `repeat_alpha/cross_C_short/compatibility.csv` 或 `H20_L_alpha/cross_C_short/compatibility.csv`。每队两行，甲看原有配合，乙看切换后零更新表现。对照两种订单的首单正确率、未送餐率和净回报。若原队表现很好，混队在甲已经失效，就要单独报告旧任务不兼容。若乙起点差异很大，也不能只用后续 AUC 解释学习速度。程序不替研究者划合格线。
+
+**看完兼容性后再选组合。** 每个组合从同一份混队初始状态分别只更新 A、只更新 B。每组四种组合共八个分支，单练期间其余成员的网络和优化器都冻结。以下命令可按实际需要删减配对。
+
+~~~bash
+bash scripts/orders.sh adapt cross --root "$SR" --history repeat --task alpha --seed 0 --require-gpu --pairs SS SR RS RR
+bash scripts/orders.sh adapt cross --root "$L" --short-root "$SR" --history H20_L --task alpha --seed 0 --require-gpu --pairs SS SL LS LL
+~~~
+
+`scores.csv` 给各分支的起点、终点与四项 AUC。`contrasts.csv` 按 after 减 before 统计。比如只练 A 时，SS → RS 只换学习者，SS → SR 只换冻结搭档。只练 B 时两者含义对调。若差异只在特定组合出现，应保留这一条件，不能单独归因于某一方。
+
+#### 第三项 · 团队如何走出固定开局？
+
+第一条只验证存档能否完整恢复。第二条才会启动三条训练分支。
+
+~~~bash
+bash scripts/orders.sh adapt fork --root "$SR" --history repeat --task alpha --seed 0 --mark 114 --audit-only
+bash scripts/orders.sh adapt fork --root "$SR" --history repeat --task alpha --seed 0 --mark 114 --require-gpu
+~~~
+
+取 `repeat_alpha/AB/u00114/state.msgpack`，分别继续只练 A、只练 B、合练 AB。C 始终冻结。三个分支继承同一份模型、Adam、厨房现场、GRU 隐状态和随机数状态。第 115 次更新沿用原学习率和奖励塑形进度，每条续至第 457 次，共增加 343 次更新。可用 `--routes A B` 等单独选择分支。
+
+在 `repeat_alpha/fork_u00114/` 下看 `scores.csv` 以及 `AB/{A,B,AB}/curve.csv`。先检查 `AB/AB/replay.csv` 中合练续跑与原曲线在共同评测点是否接近，`replay.json` 记录终点哈希能否完全复现。设备和计算内核差异可能影响复现。某一单练分支也能恢复，只能说明该成员从这个时点继续调整足以恢复。不能据此认定原合练中只有它起作用。
+
+两项实验采用密集评测。正式预算下跨历史每条 160 个点评测，分叉每条 103 个点（含第 114 次）。按实际更新间隔做梯形积分，再除以所覆盖的区间长度。分叉 AUC 仅覆盖 114–457，不能直接和 0–457 的 AUC 比较。每个点记录首单正确率、全程送餐正确率、净回报、正确送汤数及三项行为诊断。固定开局率只统计有送餐的局，须结合未送餐率和分订单首单正确率一起看。零送餐时全程正确率留空，缺少区间端点时该 AUC 也留空。
+
 ### 从 H19 存档开始训练第20张厨房
 
 `--source` 指向原 L 组日志中 `Output` 给出的 `team3_...` 目录。等所选种子和方向的 H19 保存完毕，就可以运行 `check` 校验。它只读取存档。`plan` 会显示要复用的历史步数和本次新训练步数。

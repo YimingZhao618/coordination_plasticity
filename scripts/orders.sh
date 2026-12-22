@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: GPU=3 bash scripts/orders.sh check|smoke|plan|run|report|transfer [options]
+# Usage: GPU=3 bash scripts/orders.sh check|smoke|plan|run|report|transfer|adapt [options]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CUDA_VISIBLE_DEVICES="${GPU:-3}"
@@ -31,11 +31,14 @@ run_orders() {
         transfer)
             python -m coordlab.safe_eval h19_transfer "$@"
             ;;
+        adapt)
+            python -m coordlab.safe_eval adaptation_trials "$@"
+            ;;
         plan|report)
             python -m coordlab.orders "$mode" "$@"
             ;;
         *)
-            echo "Use check, smoke, plan, run, report or transfer" >&2
+            echo "Use check, smoke, plan, run, report, transfer or adapt" >&2
             return 2
             ;;
     esac
