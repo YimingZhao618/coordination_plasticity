@@ -1,0 +1,22 @@
+{
+  "seed": 0,
+  "task": "alpha",
+  "update": 114,
+  "joint_steps": 7471104,
+  "episodes": 500,
+  "soups": 3.456,
+  "wrong": 0.13,
+  "return_unshaped": 66.52,
+  "no_delivery": 0.004,
+  "first_correct": 0.994,
+  "ingredient_taken": 10662,
+  "loaded": 7285,
+  "plated": 2072,
+  "initial_0": 251,
+  "first_correct_0": 1.0,
+  "served_0": 714,
+  "initial_1": 249,
+  "first_correct_1": 0.9879518072289156,
+  "served_1": 1038,
+  "mixed_dishes": 41
+}

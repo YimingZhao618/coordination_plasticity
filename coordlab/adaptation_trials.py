@@ -159,10 +159,10 @@ def contrasts(scores, letter):
                         row["delta_"+field] = y-x if x is not None and y is not None else None
                 yield row
 
-def run_branch(args, path, engine, evaluator, model, stream, route, progress):
+def run_branch(args, path, engine, evaluator, model, stream, route, progress, measurement=measure):
     c = engine.c
     start, last = c.marks[0], c.marks[-1]
-    mask = ROUTES[route]
+    mask = (False, False, True) if route == "C" else ROUTES[route]
     incoming = hashes(model)
     label = f"{args.mode} seed{args.seed} {path.parent.name}/{route}"
     print(f"[{label}] u{start} -> u{last}", flush=True)
@@ -183,7 +183,7 @@ def run_branch(args, path, engine, evaluator, model, stream, route, progress):
                     engine, args.target == "beta", model, stream, previous, n, last,
                     progress, label, path / "log", jnp.array(mask))
                 save_state(ck, jax.tree.leaves((model, stream)))
-        row = measure(evaluator, c, args.seed, args.target, n, point, model)
+        row = measurement(evaluator, c, args.seed, args.target, n, point, model)
         rows.append(dict(additional_steps=(n-start)*c.envs*c.rollout, **row))
         csv_file(path / "curve.csv", rows)
         previous = n
