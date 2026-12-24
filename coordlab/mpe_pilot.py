@@ -172,17 +172,27 @@ def pilot(root, spec, sources, initial, selected):
 
     if not (root / "ranked.csv").exists():
         raise ValueError("Run replay before pilot")
-    labels = ("S", selected)
-    directory = root / ("pilot_" + selected)
+    if selected is None:
+        nearest = records(root / "ranked.csv")[0]["team"]
+        labels = tuple(dict.fromkeys(("L20", "S", nearest)))
+        directory = root / "pilot_all"
+        print(f"[pilot] Nearest to S on map 300: {nearest}. Teams: {labels}", flush=True)
+    else:
+        labels = ("S", selected)
+        directory = root / ("pilot_" + selected)
     updates = spec["updates"]
     progress = None
     all_scores, all_contrasts = [], []
-    for target in TARGETS:
-        engine = build_engine(target, spec["envs"], spec["episodes"])
-        if progress is None:
-            progress = Progress(len(labels) * len(TARGETS) * (len(routes()) - 1) * updates, engine.c)
-        evaluation = Evaluation(engine, spec, target)
-        for label in labels:
+    evaluators = {}
+    for label in labels:
+        for target in TARGETS:
+            if target not in evaluators:
+                engine = build_engine(target, spec["envs"], spec["episodes"])
+                evaluators[target] = Evaluation(engine, spec, target)
+            evaluation = evaluators[target]
+            engine = evaluation.engine
+            if progress is None:
+                progress = Progress(len(labels) * len(TARGETS) * (len(routes()) - 1) * updates, engine.c)
             stage = directory / label / f"map{target}"
             team = load_team(initial, sources[label])
             for route in routes():
@@ -206,7 +216,7 @@ def pilot(root, spec, sources, initial, selected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("replay", "pilot"))
+    parser.add_argument("mode", choices=("replay", "pilot", "all"))
     parser.add_argument("--stage", choices=[f"L{i:02}" for i in range(1, 21)])
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--input", type=Path, default=Path("results/mpe_sl_1224"))
@@ -239,9 +249,9 @@ def main():
         dump(manifest, identity)
     engine = build_engine(300, spec["envs"], spec["episodes"])
     initial = engine.initialize(key(args.seed, 11))
-    if args.mode == "replay":
+    if args.mode in ("replay", "all"):
         replay(root, spec, sources, engine, initial)
-    else:
+    if args.mode in ("pilot", "all"):
         pilot(root, spec, sources, initial, args.stage)
 
 

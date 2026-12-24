@@ -7,7 +7,7 @@ case "$mode" in
     plan|report)
         exec python -u -m coordlab.mpe_acceptance "$@"
         ;;
-    run|sequence|replay|pilot)
+    run|sequence|replay|pilot|all)
         : "${GPU:?Choose a physical GPU index explicitly}"
         [[ "$GPU" =~ ^[0-9]+$ ]] || { echo 'Choose one numeric GPU index' >&2; exit 2; }
         shift
@@ -26,7 +26,7 @@ case "$mode" in
         fi
         ;;
     *)
-        echo 'Usage: bash scripts/mpe.sh plan|report ... or GPU=N bash scripts/mpe.sh run|sequence|replay|pilot ...' >&2
+        echo 'Usage: bash scripts/mpe.sh plan|report ... or GPU=N bash scripts/mpe.sh run|sequence|replay|pilot|all ...' >&2
         exit 2
         ;;
 esac
