@@ -18,7 +18,7 @@ def _sources():
                      for p in sorted(files)))
 
 
-def _run_job(root, spec, job, engines, evaluations, initial, progress):
+def _run_job(root, spec, job, engines, evaluations, initial, progress, members="ABC"):
     import jax
     import jax.numpy as j
     from .runner import key
@@ -52,7 +52,7 @@ def _run_job(root, spec, job, engines, evaluations, initial, progress):
     grid = marks(spec, job)
     checkpoints = set(grid)
     probes = probe_marks(spec, job)
-    mask = j.ones(3, dtype=bool)
+    mask = j.asarray([member in members for member in "ABC"], dtype=bool)
     rows = []
     for u in range(job.updates + 1):
         if u > last and u:
@@ -78,7 +78,7 @@ def _run_job(root, spec, job, engines, evaluations, initial, progress):
             save_state(stage / "weights" / f"u{u:05d}.msgpack", model.weights)
             state = (j.asarray(u, j.int32), model, stream)
             save_state(latest, state)
-            if u == grid[1]:
+            if len(grid) > 1 and u == grid[1]:
                 # Check an actual nonzero update, including Adam and the live rollouts.
                 recovered = read_state(latest, state)
                 if (jax.tree.structure(state) != jax.tree.structure(recovered) or
@@ -93,8 +93,12 @@ def _run_job(root, spec, job, engines, evaluations, initial, progress):
 
     if not all(np.isfinite(x).all() for x in jax.tree.leaves(jax.device_get(model))):
         raise FloatingPointError(f"Non-finite parameters: {job.name}")
+    end_hashes = hashes(model)
+    for index, member in enumerate("ABC"):
+        if member not in members and start_hashes[index] != end_hashes[index]:
+            raise RuntimeError(f"Frozen member {member} changed in {job.name}")
     save_state(stage / "weights.msgpack", model.weights)
-    dump(done_file, dict(start=start_hashes, end=hashes(model), updates=job.updates,
+    dump(done_file, dict(start=start_hashes, end=end_hashes, updates=job.updates,
                          train_map=job.train_map, test_maps=list(job.test_maps)))
 
 
