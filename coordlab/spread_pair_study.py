@@ -13,11 +13,12 @@ from .mpe_pilot import behavior
 from .mpe_protocol import Job, folder, marks, routes, schedule
 from .mpe_report import arrays, profile
 from .spread_layout_pairs import (
-    ASSIGNMENTS, TYPES, Paths, assignment_scores, geometry_screen, matched, propose_layouts,
+    ASSIGNMENTS, TYPES, Paths, assignment_scores, geometry_screen, obstacle_openings,
+    paired_assignment_errors, paired_assignment_masks, propose_layouts, refine_openings,
     sample_openings, select_pairs, stable_mode,
 )
 from .spread_pair_report import behavior_rows, contrasts, interaction_report, route_scores
-from .storage import csv_file, dump, hashes, load, read_state
+from .storage import csv_file, dump, hashes, load, put, read_state
 
 
 COMMON = 300
@@ -46,6 +47,32 @@ def spec_for(args, seed):
     return dict(seed=seed, history="paired", envs=args.envs, episodes=args.episodes,
                 horizon=100, rollout=32, log_every=16, eval_every=4, peer_repeats=args.peer_repeats,
                 updates=args.updates)
+
+
+def reference_source(archive, spec, budget):
+    previous = archive / "reference"
+    manifest = load(previous / "inputs.json")
+    meta = load(archive / "acceptance.json")
+    props = ("seed", "envs", "horizon", "rollout")
+    if (manifest["team"] != "S" or manifest["maps"] != [COMMON] or manifest["budget"] != budget
+            or manifest["source"]["previous"] != _sources()
+            or any(manifest["spec"][k] != spec[k] for k in props)):
+        raise ValueError(f"Incompatible reference training configuration: {previous}")
+    path = endpoint(previous / "anchor", budget, COMMON)
+    if file_hash(path) != meta["reference_sha256"]:
+        raise ValueError(f"Incorrect saved reference weights: {path}")
+    return path
+
+
+def install_reference(root, source, budget):
+    original = source.parent.parent
+    dest = root / "reference"
+    for name in ("inputs.json", "anchor/complete.json", "anchor/weights.msgpack",
+                 f"anchor/weights/u{budget:05d}.msgpack"):
+        path = original / name
+        put(dest / name, path.read_bytes())
+    print(f"[reference] reused {source} ({budget} updates)", flush=True)
+    return dest / "anchor" / "weights.msgpack"
 
 
 def prepare_history(root, spec, team, anchor_updates, repeat_map=100):
@@ -142,10 +169,12 @@ def physical_gate(reference, old, points, args):
     reward_best = np.where(alloc >= alloc.max(1, keepdims=True) - 1,
                            reference["allocation"]["reward"], -np.inf).max(1)
     known = np.isfinite(route_gap)
-    valid = (known & (old_score >= args.min_reference_steps) & (old_gap <= args.small_gap)
-             & (route_old >= args.min_reference_steps) & (alloc_old >= args.min_reference_steps)
-             & (route_gap <= args.small_gap) & (alloc_gap >= args.large_gap)
-             & (abs(route.max(1) - alloc.max(1)) <= args.max_reference_gap) & (reward_best > alloc_reward))
+    checks = dict(old_assignment_sound=(old_score >= args.min_reference_steps) & (old_gap <= args.small_gap),
+                  old_targets_reachable=(route_old >= args.min_reference_steps) & (alloc_old >= args.min_reference_steps),
+                  route_gap_small=route_gap <= args.small_gap, allocation_gap_large=alloc_gap >= args.large_gap,
+                  best_performance_aligned=abs(route.max(1) - alloc.max(1)) <= args.max_reference_gap,
+                  reward_agrees=reward_best > alloc_reward)
+    valid = known & np.logical_and.reduce(list(checks.values()))
     diagnostics = {}
     if valid.any():
         distances = np.linalg.norm(points[:, :3, None] - points[:, None, 3:], axis=-1)
@@ -161,16 +190,76 @@ def physical_gate(reference, old, points, args):
     distinct_need = bool(diagnostics and diagnostics["allocation"]["best_minus_fixed"] > args.small_gap)
     return dict(n=len(old), known=int(known.sum()), matched=int(valid.sum()),
                 matched_fraction=float(valid.mean()), heuristic_reference=diagnostics,
+                checks={name: int((known & value).sum()) for name, value in checks.items()},
                 pass_geometry=bool(valid.sum() >= args.min_valid and valid.mean() >= args.min_valid_fraction
                                    and distinct_need)), valid
 
 
-def calibrate(args, spec, root):
+def opening_templates(args, spec, engine, weights, old_geometry, split):
+    tag = dict(train=7, validation=9, test=11)[split]
+    points = sample_openings(np.random.default_rng([args.design_seed, tag]), args.openings)
+    points = points[old_geometry.valid(points).all(1)]
+    if not len(points):
+        raise ValueError(f"No native-map template openings for {split}.")
+    assignment, _ = observe_old(engine, weights, points, spec["seed"] ^ tag, args.repeats)
+    print(f"[{split}] old-map templates: {int((assignment >= 0).all(1).sum())}/{len(points)} "
+          "with confirmed assignments", flush=True)
+    return points, assignment
+
+
+def opening_pool(args, spec, engine, weights, pair, split, old_geometry, proposals, templates):
+    tags = dict(train=7, validation=9, test=11)
+    tag = tags[split]
+    i, j = pair
+    rng = np.random.default_rng([args.design_seed, tag, i, j])
+    points = obstacle_openings(rng, args.directed_openings, proposals[i], proposals[j])
+    masks = paired_assignment_masks(points, old_geometry, proposals[i], proposals[j])
+    valid = masks.any(axis=1)
+    direct = int(valid.sum())
+    points, masks = points[valid], masks[valid]
+    bases, old = templates
+    confirmed = (old >= 0).all(1)
+    refined, parents = refine_openings(rng, bases[confirmed], old[confirmed], old_geometry,
+                                       proposals[i], proposals[j])
+    parent_ids = np.concatenate((np.arange(direct), parents + direct))
+    points = np.concatenate((points, refined))
+    errors, strength = paired_assignment_errors(points, old_geometry, proposals[i], proposals[j], with_strength=True)
+    if len(points):
+        rollout_seed = int(np.random.SeedSequence([spec["seed"], tag, i, j]).generate_state(1)[0])
+        assignment, votes = observe_old(engine, weights, points, rollout_seed, args.repeats)
+        known = (assignment >= 0).all(axis=1)
+        allowed = (assignment[:, None] == ASSIGNMENTS).all(axis=-1)
+        selected = (allowed & (errors == 0)).any(axis=1)
+        priority = strength[np.arange(len(points)), allowed.argmax(axis=1)]
+    else:
+        assignment = np.empty((0, 3), dtype=int)
+        known = votes = selected = np.empty(0, dtype=int)
+    matched_count = int(selected.sum())
+    order, used = [], {}
+    shuffled = rng.permutation(np.flatnonzero(selected))
+    ranked = shuffled[np.argsort(-priority[shuffled], kind="stable")] if matched_count else shuffled
+    for n in ranked:
+        source = int(parent_ids[n])
+        previous = used.get(source, [])
+        if len(previous) < 4 and all(np.max(np.abs(points[n]-points[k])) >= .04 for k in previous):
+            order.append(n)
+            used.setdefault(source, []).append(n)
+        if len(order) == args.episodes:
+            break
+    diagnostics = dict(raw=args.directed_openings, separated=len(valid), direct_geometry=direct,
+                       confirmed_templates=int(confirmed.sum()), refined_geometry=len(refined),
+                       geometry_possible=len(points), stable_old=int(known.sum()), old_assignment_matches=matched_count,
+                       retained=len(order), retained_sources=len(used))
+    return (points[order], assignment[order], votes[order]), diagnostics
+
+
+def calibrate(args, spec, root, source):
     from .mpe_sequence import build_engine
     from .runner import Progress, key
     from .spread_pair_physics import evaluation, pair_engine, physical_reference
 
-    ref_path = prepare_history(root / "reference", spec, "S", args.reference_updates)
+    ref_path = (install_reference(root, source, args.reference_updates) if source else
+                prepare_history(root / "reference", spec, "S", args.reference_updates))
     native = build_engine(COMMON, spec["envs"], spec["episodes"])
     initial = native.initialize(key(spec["seed"], 11))
     reference_model = initial._replace(weights=read_state(ref_path, initial.weights))
@@ -180,58 +269,55 @@ def calibrate(args, spec, root):
     geometry_rng = np.random.default_rng([args.design_seed, 1])
     proposals = propose_layouts(geometry_rng, radii, args.candidates)
     geometry = [Paths(x, radii) for x in proposals]
-    pools = {}
-    for split, tag in (("train", 7), ("validation", 9), ("test", 11)):
-        pts = sample_openings(np.random.default_rng([args.design_seed, tag]), args.openings)
-        pts = pts[old_geometry.valid(pts).all(1)]
-        if not len(pts):
-            raise ValueError("No valid old-layout openings")
-        actual, votes = observe_old(native, reference_model.weights, pts, spec["seed"] ^ tag, args.repeats)
-        screen = geometry_screen(pts, old_geometry, actual, geometry)
-        pools[split] = (pts, actual, votes, screen)
-    train_points, known, _, screen = pools["train"]
-    shortlisted = select_pairs(screen, (known >= 0).all(1), args.shortlist, distinct=False)
+    train_templates = opening_templates(args, spec, native, reference_model.weights, old_geometry, "train")
+    scout, roster = train_templates
+    known = (roster >= 0).all(1)
+    screen = geometry_screen(scout, old_geometry, roster, geometry)
+    shortlisted = select_pairs(screen, known, args.shortlist, distinct=False, per_role=3)
     screened = []
-    for i, j in shortlisted:
-        selected = np.flatnonzero(matched(screen[i], screen[j]) & (known >= 0).all(1))[:args.episodes]
-        if not len(selected):
-            screened.append((0, 0., i, j))
-            continue
-        pts = train_points[selected]
-        screening_spec = dict(spec, episodes=len(pts))
-        phys = {name: physical_reference(pair_engine(pos, radii, pts, screening_spec), pts, args.design_seed)
-                for name, pos in (("old", centers), ("route", proposals[i]), ("allocation", proposals[j]))}
-        check, _ = physical_gate(phys, known[selected], pts, args)
-        screened.append((check["matched"], check["matched_fraction"], i, j))
-    screened.sort(key=lambda row: (-row[0], -row[1], row[2:]))
-    choices = []
-    for _, _, i, j in screened:
-        if any(i in pair or j in pair for pair in choices):
-            continue
-        choices.append((i, j))
-        if len(choices) == args.pairs:
-            break
-    dump(root / "candidate_screen.json", dict(candidates=[
-        dict(route=i, allocation=j, matched=n, fraction=f) for n, f, i, j in screened],
-        choices=choices))
+    train_pools = {}
+    for pair in shortlisted:
+        i, j = pair
+        data, diagnostic = opening_pool(args, spec, native, reference_model.weights,
+                                        pair, "train", old_geometry, geometry, train_templates)
+        train_pools[pair] = data
+        pts, known, _ = data
+        measured = dict(matched=0, matched_fraction=0., pass_geometry=False)
+        if len(pts):
+            screening_spec = dict(spec, episodes=len(pts))
+            phys = {name: physical_reference(pair_engine(pos, radii, pts, screening_spec), pts, args.design_seed)
+                    for name, pos in (("old", centers), ("route", proposals[i]), ("allocation", proposals[j]))}
+            measured, _ = physical_gate(phys, known, pts, args)
+        row = dict(route=i, allocation=j, openings=diagnostic, **measured)
+        screened.append(row)
+        print(f"[layout {i}/{j}] {diagnostic['geometry_possible']} geometry proposals, "
+              f"{len(pts)} confirmed old assignments, {measured['matched']} physical matches", flush=True)
+    screened.sort(key=lambda row: (-row["pass_geometry"], -row["matched"], -row["matched_fraction"],
+                                   row["route"], row["allocation"]))
+    choices = [(r["route"], r["allocation"]) for r in screened]
+    dump(root / "candidate_screen.json", dict(candidates=screened, choices=choices))
+    validation_templates = opening_templates(args, spec, native, reference_model.weights, old_geometry, "validation")
+    test_templates = None
     results = []
+    pilot_layouts = set()
+    entered_pilots = 0
     for idx, (i, j) in enumerate(choices, 1):
+        if entered_pilots == args.pairs:
+            break
+        if i in pilot_layouts or j in pilot_layouts:
+            continue
         label = f"pair{idx:02d}"
         dest = root / label
         pair_centers = dict(old=centers, route=proposals[i], allocation=proposals[j])
-        chosen = {}
-        for split, (points, old, votes, screen) in pools.items():
-            selected = np.flatnonzero(matched(screen[i], screen[j]))
-            if split != "train":
-                selected = selected[:args.episodes]
-            chosen[split] = (points[selected], old[selected], votes[selected])
-        train, _, _ = chosen["train"]
-        validation_pts, old, votes = chosen["validation"]
-        test, final_old, final_votes = chosen["test"]
-        print(f"[{label}] geometry cases: {len(train)} train, {len(validation_pts)} validation, "
-              f"{len(test)} final test", flush=True)
-        if min(len(train), len(validation_pts), len(test)) < args.min_valid:
-            results.append(dict(pair=label, train=len(train), validation=len(validation_pts), test=len(test), accepted=False,
+        train, _, _ = train_pools[i, j]
+        (validation_pts, old, votes), validation_sampling = opening_pool(
+            args, spec, native, reference_model.weights, (i, j), "validation", old_geometry, geometry,
+            validation_templates)
+        sampling = dict(validation=validation_sampling)
+        print(f"[{label} layout {i}/{j}] {len(train)} train and {len(validation_pts)} validation cases", flush=True)
+        if min(len(train), len(validation_pts)) < args.min_valid:
+            results.append(dict(pair=label, layout_pair=[i, j], train=len(train), validation=len(validation_pts),
+                                opening_sampling=sampling, accepted=False,
                                 reason="too_few_geometry_cases"))
             continue
         paired_spec = dict(spec, episodes=len(validation_pts))
@@ -245,11 +331,14 @@ def calibrate(args, spec, root):
         _archive(dest / "validation_openings.npz", points=validation_pts, old=old, old_votes=votes, matched=matched_mask)
         for kind, result in physical.items():
             _archive(dest / f"{kind}_validation_reference.npz", **result)
-        trial = dict(pair=label, train=len(train), test=len(test), **validation, accepted=False, pilots=[])
+        trial = dict(pair=label, layout_pair=[i, j], train=len(train), **validation,
+                     opening_sampling=sampling, accepted=False, pilots=[])
         results.append(trial)
         if not validation["pass_geometry"]:
             trial["reason"] = "physical_matching_failed"
             continue
+        entered_pilots += 1
+        pilot_layouts.update((i, j))
         pilot_seeds = [args.reference_seed, *args.pilot_seeds]
         progress = Progress(6*spec["updates"]*len(pilot_seeds), engines[COMMON].c)
         for seed in pilot_seeds:
@@ -258,7 +347,10 @@ def calibrate(args, spec, root):
             path = ref_path if seed == args.reference_seed else prepare_history(
                 root / f"pilot_history_seed{seed}", dict(spec, seed=seed), "S", args.reference_updates)
             model = pilot_initial._replace(weights=read_state(path, pilot_initial.weights))
-            roster, support = observe_old(native, model.weights, validation_pts, seed ^ 9, args.repeats)
+            if seed == args.reference_seed:
+                roster, support = old, votes
+            else:
+                roster, support = observe_old(native, model.weights, validation_pts, seed ^ 9, args.repeats)
             _, pilot_mask = physical_gate(physical, roster, validation_pts, args)
             for kind in TYPES:
                 target = ids[kind]
@@ -282,6 +374,15 @@ def calibrate(args, spec, root):
         trial["accepted"] = sum(x["passed"] for x in trial["pilots"]) >= 2
         trial["reason"] = "passed" if trial["accepted"] else "learned_reassignment_not_established"
         if trial["accepted"]:
+            if test_templates is None:
+                test_templates = opening_templates(args, spec, native, reference_model.weights, old_geometry, "test")
+            (test, final_old, final_votes), test_sampling = opening_pool(
+                args, spec, native, reference_model.weights, (i, j), "test", old_geometry, geometry, test_templates)
+            sampling["test"] = test_sampling
+            trial["test"] = len(test)
+            if len(test) < args.min_valid:
+                trial.update(accepted=False, reason="too_few_independent_test_cases")
+                continue
             final_reference = {kind: physical_reference(engines[ids[kind]], test, args.design_seed)
                                for kind in pair_centers}
             trial["final_geometry"], final_mask = physical_gate(final_reference, final_old, test, args)
@@ -421,6 +522,8 @@ def main():
     parser.add_argument("--pilot-seeds", nargs="+", type=int, default=[10002, 10003])
     parser.add_argument("--design-seed", type=int, default=20261225)
     parser.add_argument("--reference-updates", type=int, default=1024)
+    parser.add_argument("--reference-from", type=Path,
+                        help="Reuse the frozen reference from a completed paired-accept archive")
     parser.add_argument("--anchor-updates", type=int, default=256)
     parser.add_argument("--updates", type=int)
     parser.add_argument("--repeat-map", type=int, default=100)
@@ -430,6 +533,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--candidates", type=int, default=64)
     parser.add_argument("--openings", type=int, default=131072)
+    parser.add_argument("--directed-openings", type=int, default=65536,
+                        help="Fresh obstacle-conditioned proposals per layout pair and split")
     parser.add_argument("--pairs", type=int, default=2)
     parser.add_argument("--shortlist", type=int, default=12)
     parser.add_argument("--min-valid", type=int, default=12)
@@ -449,7 +554,7 @@ def main():
             not 0 <= args.reference_seed <= SEED_MAX - 10 or args.repeat_map == COMMON):
         parser.error("Use unique history seeds, a separate reference seed and a non-anchor repeat map.")
     if (any(n <= 0 or n % 4 for n in (args.updates, args.anchor_updates, args.reference_updates)) or
-            min(args.envs, args.peer_repeats, args.pairs, args.openings) <= 0 or
+            min(args.envs, args.peer_repeats, args.pairs, args.openings, args.directed_openings) <= 0 or
             not 2 <= args.min_valid <= args.episodes or args.candidates < 2*args.pairs or args.repeats < 3 or
             args.shortlist < args.pairs or
             not 0 <= args.small_gap < args.large_gap <= 100 or not 0 < args.max_reference_gap <= 100 or
@@ -458,7 +563,9 @@ def main():
         parser.error("Invalid budgets, sample counts or acceptance thresholds.")
     if args.mode == "plan":
         batch = args.envs*32
-        print(f"Pair acceptance: reference seed {args.reference_seed}; {args.candidates} layouts; up to {args.pairs} pairs.")
+        print(f"Pair acceptance: reference seed {args.reference_seed}; {args.candidates} layouts; "
+              f"up to {args.pairs} pairs entering learning trials; "
+              f"{args.directed_openings:,} directed proposals per pair and split.")
         print(f"Comparison seeds {args.seeds}: S 1, R 20, L20 20 history stages.")
         print(f"Per seed: {(41*args.anchor_updates)*batch:,} historical steps before any reuse; "
               f"{60*args.updates*batch:,} training steps per accepted pair across all three teams "
@@ -471,6 +578,14 @@ def main():
         raise RuntimeError("No GPU backend found.")
     root = args.out or (args.acceptance if args.mode == "accept" else Path("results/mpe_pair_compare"))
     archive = args.acceptance.resolve()
+    source = None
+    if args.reference_from:
+        if args.mode != "accept":
+            parser.error("--reference-from is available on paired-accept.")
+        reference_root = args.reference_from.resolve()
+        if root.resolve().is_relative_to(reference_root) or reference_root.is_relative_to(root.resolve()):
+            parser.error("Store the new acceptance beside the reference archive in a separate directory.")
+        source = reference_source(reference_root, spec_for(args, args.reference_seed), args.reference_updates)
     if args.mode == "compare":
         if root.resolve().is_relative_to(archive) or archive.is_relative_to(root.resolve()):
             parser.error("Keep comparison and acceptance outputs in separate directories.")
@@ -483,8 +598,9 @@ def main():
     with (root / "run.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.mode == "accept":
-            identify(root, dict(settings=saved_args(args), source=sources()))
-            calibrate(args, spec_for(args, args.reference_seed), root)
+            identify(root, dict(settings=saved_args(args), source=sources(),
+                                reference_input_sha256=file_hash(source) if source else None))
+            calibrate(args, spec_for(args, args.reference_seed), root, source)
         else:
             compare(args, root, archive, accepted)
 
