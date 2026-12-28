@@ -203,3 +203,21 @@ GPU=2 bash scripts/mpe.sh paired-accept \
 - 采用校准预算 `--updates 512` 和正式比较预算 `--updates 1024`。通过条件预先写入各次验收的输入记录，每项数值均为首轮可调整的操作标准。若校准报告表明题库未通过，可用新的 `--out` 重做候选，调整标准须记录原因并另取验证开局。在指定验收目录时为正式比较传入对应的 `--acceptance`。
 
 上述入口先做从 H20 分叉的同起点对照。已有的 H21～H24、换序、个人导航和多种子入口仍可用于原布局。新版配对题要进入连续序列时，应按上一阶段实际分配重新验收每一次切换。
+
+### pair03 续训和 R 组历史准备
+
+```bash
+GPU=0 bash scripts/mpe.sh paired-extend \
+  --archive results/mpe_pair_accept_v3 --pair pair03 --seed 10001 \
+  --until 1024 --out results/mpe_pair03_u1024
+
+GPU=0 bash scripts/mpe.sh r-h20 \
+  --archive results/mpe_sl_1224 --seeds 0 1 2 --repeat-map 100 \
+  --out results/mpe_r_h20
+```
+
+第一条恢复原来的网络、优化器、随机流和环境状态。用原验收的代码与参数重建训练开局池，核对候选诊断、断点里最后一次重置的地标次序以及第 512 次评测。任一核对失败时停止续训。两类任务都延长 ABC 和续练旧图两条分支，因此对照始终使用相同训练量。原验收目录不写入。
+
+续训按每四次更新记录逐局地标去向。`route/ABC`、`allocation/ABC` 及两条 `old` 分支都输出 `landmark_changes.csv` 与 `checkpoint_summary.csv`。逐局表对比旧图分配、第 512 次和上一个检查点。0～2 是物理地标编号，-1 表示未判明稳定去向。汇总表同时给出全部 45 局和通过物理判据的 17 局。新作业中断后用原命令从最近一个完整评测点继续。
+
+第二条逐个对齐旧 S、L20 存档的训练配置。每个种子在 100 号图重复练 19 段，最后练 300 号图，按旧历史预算停止在 H20。三个权重的相对路径和 SHA-256 在 `results/mpe_r_h20/anchors.json`。

@@ -55,7 +55,7 @@ case "$mode" in
         elapsed=$((SECONDS - start))
         printf '[finished multi-seed] %d seeds | elapsed %dh %02dm %02ds\n' "$total" "$((elapsed / 3600))" "$((elapsed / 60 % 60))" "$((elapsed % 60))"
         ;;
-    run|sequence|continue|replay|pilot|all|navigation|paired-accept|paired-compare)
+    run|sequence|continue|replay|pilot|all|navigation|paired-accept|paired-compare|paired-extend|r-h20)
         : "${GPU:?Choose a physical GPU index explicitly}"
         [[ "$GPU" =~ ^[0-9]+$ ]] || { echo 'Choose one numeric GPU index' >&2; exit 2; }
         shift
@@ -75,12 +75,14 @@ case "$mode" in
             python -u -m coordlab.navigation_mpe "$@" 2>&1 | tee "$log"
         elif [[ "$mode" == paired-accept || "$mode" == paired-compare ]]; then
             python -u -m coordlab.spread_pair_study "${mode#paired-}" --require-gpu "$@" 2>&1 | tee "$log"
+        elif [[ "$mode" == paired-extend || "$mode" == r-h20 ]]; then
+            python -u -m coordlab.pair_followup "$mode" "$@" 2>&1 | tee "$log"
         else
             python -u -m coordlab.mpe_pilot "$mode" "$@" 2>&1 | tee "$log"
         fi
         ;;
     *)
-        echo 'Usage: bash scripts/mpe.sh plan|report|paired-plan ... or GPU=N bash scripts/mpe.sh run|sequence|continue|replay|pilot|all|order-study|multi-seed|navigation|paired-accept|paired-compare ...' >&2
+        echo 'Usage: bash scripts/mpe.sh plan|report|paired-plan ... or GPU=N bash scripts/mpe.sh run|sequence|continue|replay|pilot|all|order-study|multi-seed|navigation|paired-accept|paired-compare|paired-extend|r-h20 ...' >&2
         exit 2
         ;;
 esac
