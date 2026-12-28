@@ -13,6 +13,12 @@ from .runner import key
 from .spread_layout_pairs import ASSIGNMENTS, GOAL_RADIUS, MEMBERS, Paths
 
 
+def place_opening(world, opening):
+    """Replace member and landmark starts while keeping the environment's obstacles."""
+    position = world.state.p_pos.at[:6].set(opening)
+    return world._replace(state=world.state.replace(p_pos=position))
+
+
 class PairedSpread(Spread):
     def __init__(self, centers, radii, training):
         super().__init__(300)
@@ -23,10 +29,7 @@ class PairedSpread(Spread):
     def reset(self, board, rng):
         world = super().reset(board, rng)
         sample = jax.random.randint(jax.random.fold_in(rng, 875), (), 0, len(self.training))
-        return self.place(world, self.training[sample])
-
-    def place(self, world, opening):
-        return world._replace(state=world.state.replace(p_pos=world.state.p_pos.at[:6].set(opening)))
+        return place_opening(world, self.training[sample])
 
 
 def pair_engine(centers, radii, training, spec):
@@ -38,7 +41,7 @@ def pair_engine(centers, radii, training, spec):
 
 def worlds(engine, openings, seed):
     states = engine.reset_batch(False, jax.random.split(key(seed, 870), len(openings)))
-    return jax.vmap(engine.env.place)(states, j.asarray(openings))
+    return jax.vmap(place_opening)(states, j.asarray(openings))
 
 
 def evaluation(engine, spec, label, openings, matched_seed):
